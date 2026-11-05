@@ -108,19 +108,16 @@ async fn backend_tab_edits_external_connections_and_shows_only_managed_controls_
     assert!(fake.data.core_writes.lock().unwrap().is_empty());
 }
 async fn attach(root: &std::path::Path) -> Client {
-    tokio::time::timeout(
-        Duration::from_secs(if cfg!(windows) { 20 } else { 6 }),
-        async {
-            loop {
-                if let Ok(c) = Client::existing(root) {
-                    if c.request(Command::Status).await.is_ok() {
-                        return c;
-                    }
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(c) = Client::existing(root) {
+                if c.request(Command::Ready).await.is_ok() {
+                    return c;
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
             }
-        },
-    )
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
     .await
     .expect("managed controller ready")
 }
@@ -296,7 +293,9 @@ async fn managed_startup_connects_without_opening_settings() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("managed");
     let _controller = Controller(tokio::spawn(managed::serve(root.clone())));
-    let _client = attach(&root).await;
+    let client = attach(&root).await;
+    let ready = client.request(Command::Ready).await.unwrap().status;
+    assert!(ready.autostart.is_none() && ready.autostart_error.is_none());
 
     for saved_mode in [true, false] {
         let store = Store::new(dir.path().join(format!("client-{saved_mode}.json")));
@@ -328,4 +327,56 @@ async fn managed_startup_connects_without_opening_settings() {
         assert!(a.overlay.is_none());
         assert!(a.managed.active);
     }
+}
+
+#[tokio::test]
+async fn managed_readiness_falls_back_to_older_controllers() {
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+    use std::sync::{Arc, Mutex};
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let observed = actions.clone();
+    let router = Router::new().route(
+        "/command",
+        post(move |Json(request): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push(request["action"].as_str().unwrap().to_owned());
+                if request["action"] == "ready" {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                Json(serde_json::json!({"error":null,"status":{
+                    "binary":"legacy-core","profiles":[],"current":null,"backend":null,
+                    "message":"legacy controller","autostart":true
+                }}))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = Controller(tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .map_err(|e| e.to_string())
+    }));
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("controller.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "port":port,"token":uuid::Uuid::new_v4().to_string()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (_, status) = Client::connect(
+        root.path().to_owned(),
+        std::path::Path::new("must-not-spawn"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.autostart, Some(true));
+    assert_eq!(*actions.lock().unwrap(), ["ready", "status"]);
 }

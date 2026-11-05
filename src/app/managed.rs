@@ -234,6 +234,10 @@ impl Application {
                 self.managed.client = Some(client);
                 self.managed.message = reply.error.unwrap_or_else(|| reply.status.message.clone());
                 let backend = reply.status.backend.clone();
+                let inspect_startup = connect
+                    && reply.status.autostart.is_none()
+                    && reply.status.autostart_error.is_none()
+                    && matches!(self.overlay, Some(Overlay::Backend(_)));
                 self.managed.status = Some(reply.status);
                 self.notice = self.managed.message.clone();
                 if self.managed.active && connect {
@@ -247,6 +251,9 @@ impl Application {
                     } else {
                         self.unbind();
                     }
+                }
+                if inspect_startup {
+                    self.managed_command(Command::Status, false);
                 }
             }
         }

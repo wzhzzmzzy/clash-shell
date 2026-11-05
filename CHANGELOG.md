@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — 2026-11-05
+## 0.3.1 — 2026-11-05
 
 ### Added
 
@@ -11,7 +11,7 @@
 
 - Managed mode now starts on the main dashboard without opening Backend settings, whether restored from saved configuration or selected with `--managed`. Automatic connection and manual settings access still work.
 - Windows managed controllers, cores and configuration validators start without extra console windows.
-- Windows startup ownership is checked by SID, including Task Scheduler short-name readback. Slow initial system queries no longer cause false controller connection failures.
+- Windows startup ownership is checked by SID, including Task Scheduler short-name readback. Managed readiness uses a separate lightweight request, so slow Windows system queries cannot block startup. Login startup is inspected when Backend settings are opened.
 - Enabling login startup requires an absolute core executable path, avoiding dependence on an interactive shell's PATH.
 
 Login startup changes do not start or stop the current core. Quitting the TUI leaves the managed core running; an explicit Stop remains respected. Linux requires a systemd user session. Windows uses the current user's interactive login token without storing a password or requesting elevation. Existing startup registrations for another configuration are preserved.

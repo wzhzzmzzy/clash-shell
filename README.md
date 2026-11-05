@@ -188,8 +188,8 @@ CI runs formatting, Clippy and the test suite on Linux, macOS and Windows for `m
 To release, update the package version in `Cargo.toml` and `Cargo.lock`, commit and push `main`, then create and push a matching tag:
 
 ```sh
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 The Release workflow also accepts an existing tag through **Run workflow**. If all builds succeeded but publishing failed, run **Publish built release** with that tag and the Release run ID to reuse the same verified artifacts without rebuilding. Tags containing a prerelease suffix produce prereleases. Publishing uses the workflow's built-in `GITHUB_TOKEN`; no personal token needs to be saved as a repository secret.

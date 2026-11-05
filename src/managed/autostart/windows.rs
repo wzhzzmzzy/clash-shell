@@ -223,11 +223,7 @@ mod native {
             let client = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 loop {
                     if let Ok(client) = crate::managed::Client::existing(temp.path()) {
-                        if client
-                            .request(crate::managed::Command::Status)
-                            .await
-                            .is_ok()
-                        {
+                        if client.request(crate::managed::Command::Ready).await.is_ok() {
                             break client;
                         }
                     }
@@ -246,13 +242,13 @@ mod native {
             assert!(!task.request("disable").unwrap());
             assert!(!task.request("status").unwrap());
             client
-                .request(crate::managed::Command::Status)
+                .request(crate::managed::Command::Ready)
                 .await
                 .unwrap();
             assert!(task.request("enable").unwrap());
             // This client retains the original endpoint/token; a restart would invalidate it.
             client
-                .request(crate::managed::Command::Status)
+                .request(crate::managed::Command::Ready)
                 .await
                 .unwrap();
         }

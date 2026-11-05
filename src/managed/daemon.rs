@@ -45,19 +45,27 @@ impl Manager {
             self.message = "Managed core stopped unexpectedly; Start to retry".into();
         }
     }
-    async fn status(&mut self) -> Status {
+    async fn status(&mut self, inspect_startup: bool) -> Status {
         self.check_child();
-        let root = self.store.root.clone();
-        let startup = tokio::task::spawn_blocking(move || super::autostart::status(&root))
-            .await
-            .unwrap_or_else(|_| Err("Cannot inspect login startup".into()));
+        let startup = if inspect_startup {
+            let root = self.store.root.clone();
+            Some(
+                tokio::task::spawn_blocking(move || super::autostart::status(&root))
+                    .await
+                    .unwrap_or_else(|_| Err("Cannot inspect login startup".into())),
+            )
+        } else {
+            None
+        };
         Status {
             binary: self.state.binary.clone(),
             profiles: self.state.profiles.iter().map(Profile::info).collect(),
             current: self.state.current.clone(),
             backend: self.child.as_ref().map(|_| self.backend()),
-            autostart: startup.as_ref().ok().copied(),
-            autostart_error: startup.err(),
+            autostart: startup
+                .as_ref()
+                .and_then(|result| result.as_ref().ok().copied()),
+            autostart_error: startup.and_then(Result::err),
             message: match self.log.as_ref().and_then(super::log::Capture::error) {
                 Some(error) => format!("{}; core log unavailable: {error}", self.message),
                 None => self.message.clone(),
@@ -216,7 +224,7 @@ impl Manager {
     }
     async fn execute(&mut self, command: Command) -> Result<(), String> {
         match command {
-            Command::Status => return Ok(()),
+            Command::Status | Command::Ready => return Ok(()),
             Command::Autostart { enabled } => {
                 if enabled && self.child.is_none() {
                     return Err("Start the managed core before enabling login startup".into());
@@ -477,9 +485,10 @@ async fn handle(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let mut manager = service.manager.lock().await;
+    let inspect_startup = !matches!(command, Command::Ready);
     let error = manager.command(command).await.err();
     Ok(Json(Reply {
-        status: manager.status().await,
+        status: manager.status(inspect_startup).await,
         error,
     }))
 }

@@ -63,6 +63,7 @@ pub struct Status {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Status,
+    Ready,
     Autostart {
         enabled: bool,
     },
@@ -114,15 +115,11 @@ impl Client {
     pub async fn request(&self, command: Command) -> Result<Reply, String> {
         let response = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(if matches!(command, Command::Status) {
-                // The first Windows PowerShell / Task Scheduler query can take several seconds.
-                if cfg!(windows) {
-                    15
-                } else {
-                    2
-                }
-            } else {
-                100
+            .timeout(Duration::from_secs(match command {
+                Command::Ready => 2,
+                Command::Status if !cfg!(windows) => 2,
+                // Windows native startup inspection can be slow, especially on ARM64.
+                _ => 100,
             }))
             .build()
             .map_err(|_| "Cannot create managed client")?
@@ -140,6 +137,13 @@ impl Client {
             .await
             .map_err(|_| "Invalid managed controller response".into())
     }
+    async fn ready(&self) -> Result<Reply, String> {
+        match self.request(Command::Ready).await {
+            Ok(reply) => Ok(reply),
+            // Older controllers do not know the lightweight readiness request.
+            Err(_) => self.request(Command::Status).await,
+        }
+    }
     pub fn existing(root: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(root.join("controller.json"))
             .map_err(|_| "Managed controller not running")?;
@@ -156,7 +160,7 @@ impl Client {
     /// Called only after the user chooses managed mode. Never examines external processes.
     pub async fn connect(root: PathBuf, executable: &Path) -> Result<(Self, Status), String> {
         if let Ok(client) = Self::existing(&root) {
-            if let Ok(reply) = client.request(Command::Status).await {
+            if let Ok(reply) = client.ready().await {
                 return Ok((client, reply.status));
             }
         }
@@ -195,7 +199,7 @@ impl Client {
         for _ in 0..350 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Ok(client) = Self::existing(&root) {
-                if let Ok(reply) = client.request(Command::Status).await {
+                if let Ok(reply) = client.ready().await {
                     return Ok((client, reply.status));
                 }
             }
@@ -203,7 +207,7 @@ impl Client {
                 // A concurrent TUI may have won the directory lock; its endpoint can appear next.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if let Ok(client) = Self::existing(&root) {
-                    if let Ok(reply) = client.request(Command::Status).await {
+                    if let Ok(reply) = client.ready().await {
                         return Ok((client, reply.status));
                     }
                 }
