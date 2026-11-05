@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — 2026-11-05
+
+### Added
+
+- Linux login startup through a systemd user service and Windows login startup through a current-user Task Scheduler task, using the existing Backend → Managed → Start at login switch.
+- Native service/task verification in Linux and Windows CI, including enabled-state readback, configuration ownership checks and confirmation that toggling startup preserves the running controller.
+
+### Fixed
+
+- Managed mode now starts on the main dashboard without opening Backend settings, whether restored from saved configuration or selected with `--managed`. Automatic connection and manual settings access still work.
+- Windows managed controllers, cores and configuration validators start without extra console windows.
+- Enabling login startup requires an absolute core executable path, avoiding dependence on an interactive shell's PATH.
+
+Login startup changes do not start or stop the current core. Quitting the TUI leaves the managed core running; an explicit Stop remains respected. Linux requires a systemd user session. Windows uses the current user's interactive login token without storing a password or requesting elevation. Existing startup registrations for another configuration are preserved.
+
 ## 0.2.0 — 2026-11-05
 
 ### Added

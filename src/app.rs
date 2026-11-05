@@ -501,7 +501,6 @@ impl Application {
             app.config.managed_root.clone().map(Ok)
         };
         if let Some(root) = managed_root {
-            app.overlay = Some(Overlay::Backend(managed::BackendForm::default()));
             match root {
                 Ok(root) => app.enable_managed(root, options.core_binary.clone()),
                 Err(e) => app.managed.message = e,

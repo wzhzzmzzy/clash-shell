@@ -37,6 +37,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Prepare isolated runner user manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: Verify native login startup registration
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        env:
+          CLASH_SHELL_TEST_BINARY: ${{ github.workspace }}/target/debug/clash-shell.exe
+        run: |
+          cargo build --locked
+          cargo test --locked --lib native_login_startup_toggle -- --ignored --test-threads=1
       - name: Verify terminal restoration
         if: runner.os != 'Windows'
         run: python3 scripts/check_pty.py target/debug/clash-shell

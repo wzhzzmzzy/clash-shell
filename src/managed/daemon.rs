@@ -215,6 +215,11 @@ impl Manager {
                 if enabled && self.child.is_none() {
                     return Err("Start the managed core before enabling login startup".into());
                 }
+                if enabled && !std::path::Path::new(&self.state.binary).is_absolute() {
+                    return Err(
+                        "Set an absolute core executable path before enabling login startup".into(),
+                    );
+                }
                 super::autostart::set(&self.store.root, enabled)?;
                 self.message = if enabled {
                     "Login startup enabled · quitting this TUI keeps the core running"
@@ -392,6 +397,8 @@ fn free_port() -> Result<u16, String> {
 }
 fn core_command(store: &ManagedStore, state: &State) -> Process {
     let mut c = Process::new(&state.binary);
+    #[cfg(windows)]
+    c.creation_flags(0x08000000); // CREATE_NO_WINDOW for the core and configuration validator.
     c.arg("-d")
         .arg(store.root.join("core"))
         .stdin(Stdio::null())
@@ -570,6 +577,29 @@ mod tests {
             .unwrap()
             .lines()
             .count()
+    }
+    #[tokio::test]
+    async fn login_startup_rejects_shell_dependent_core_paths_without_stopping_core() {
+        let (_dir, mut m, _) = manager();
+        m.state.binary = "mihomo".into();
+        m.child = Some(
+            Process::new("/bin/sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = m.child.as_ref().unwrap().id();
+        let before = serde_json::to_value(&m.state).unwrap();
+        assert!(m
+            .execute(Command::Autostart { enabled: true })
+            .await
+            .unwrap_err()
+            .contains("absolute"));
+        assert_eq!(m.child.as_ref().unwrap().id(), pid);
+        assert!(m.child.as_mut().unwrap().try_wait().unwrap().is_none());
+        assert_eq!(serde_json::to_value(&m.state).unwrap(), before);
+        m.stop_child().await.unwrap();
     }
     #[tokio::test]
     async fn refresh_validates_once_and_inactive_profile_never_rewrites_active_yaml() {

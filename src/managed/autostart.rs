@@ -1,14 +1,25 @@
 //! Login startup is OS state, not a second copy of the managed configuration.
+#[cfg(not(any(target_os = "linux", windows)))]
 use std::path::Path;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) fn status(_root: &Path) -> Result<bool, String> {
-    Err("Login startup is currently supported on macOS".into())
+    Err("Login startup is supported on macOS, Linux and Windows".into())
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) fn set(_root: &Path, _enabled: bool) -> Result<(), String> {
-    Err("Login startup is currently supported on macOS".into())
+    Err("Login startup is supported on macOS, Linux and Windows".into())
 }
+
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::{set, status};
+
+#[cfg(any(windows, test))]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::{set, status};
 
 #[cfg(target_os = "macos")]
 pub(super) use macos::{set, status};

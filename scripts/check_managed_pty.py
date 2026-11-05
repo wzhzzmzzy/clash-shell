@@ -84,6 +84,14 @@ with tempfile.TemporaryDirectory(prefix="clash-shell-managed-pty-") as work:
     terminal = None
     controller_pid = None
 
+    def controller_process():
+        # Locate only the daemon launched for this exact disposable directory.
+        for row in subprocess.check_output(["ps", "-axo", "pid=,command="], text=True).splitlines():
+            pid, command = row.strip().split(None, 1)
+            if command == f"{binary} --managed-daemon {root}":
+                return int(pid)
+        return None
+
     def state():
         return json.loads((root / "state.json").read_text())
 
@@ -99,14 +107,12 @@ with tempfile.TemporaryDirectory(prefix="clash-shell-managed-pty-") as work:
 
     try:
         terminal = Terminal(config, "--managed", "--managed-dir", str(root), "--core-binary", str(core))
-        terminal.until(lambda: state()["binary"] == str(core) and b"Managed" in terminal.output)
+        terminal.until(lambda: state()["binary"] == str(core))
         terminal.receive(0.5)
-        # Locate only the daemon launched for this exact disposable directory, for cleanup.
-        for row in subprocess.check_output(["ps", "-axo", "pid=,command="], text=True).splitlines():
-            pid, command = row.strip().split(None, 1)
-            if command == f"{binary} --managed-daemon {root}":
-                controller_pid = int(pid)
+        controller_pid = controller_process()
         assert controller_pid is not None
+        terminal.send(",lllll")  # Startup stays on the dashboard; open Backend explicitly.
+        terminal.receive(0.3)
         terminal.send("jjjj\rLocal\t" + str(source) + "\r")
         terminal.until(lambda: len(state()["profiles"]) == 1)
         terminal.receive(0.2)
@@ -116,7 +122,9 @@ with tempfile.TemporaryDirectory(prefix="clash-shell-managed-pty-") as work:
         terminal.send(",")  # Core settings
         terminal.until(lambda: b"Persistent" in terminal.output)
         terminal.receive(0.4)
-        terminal.send("\rl\r")  # rule -> global, persisted through the managed controller
+        terminal.send("\r")  # Enter editing before sending the value change.
+        terminal.send("l")  # rule -> global
+        terminal.send("\r")
         terminal.until(lambda: state()["overrides"].get("mode") == "global" and mode() == "global")
         terminal.receive(0.2)
         terminal.send("qq")
@@ -129,6 +137,8 @@ with tempfile.TemporaryDirectory(prefix="clash-shell-managed-pty-") as work:
         terminal = Terminal(config)  # saved opt-in reconnects without flags
         terminal.until(lambda: b"Connected" in terminal.output)
         assert mode() == "global"
+        terminal.send(",lllll")
+        terminal.receive(0.3)
         terminal.send("jjj\r")  # Stop -> default No
         terminal.send("h\r")
         terminal.until(lambda: status()["backend"] is None)
@@ -145,6 +155,7 @@ with tempfile.TemporaryDirectory(prefix="clash-shell-managed-pty-") as work:
     finally:
         if terminal:
             terminal.close()
+        controller_pid = controller_pid or controller_process()
         if controller_pid is not None:
             os.kill(controller_pid, signal.SIGTERM)
             deadline = time.monotonic() + 4

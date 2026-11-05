@@ -9,6 +9,15 @@ use clash_shell::{
 async fn main() -> std::io::Result<()> {
     let options = Options::parse();
     if let Some(root) = options.managed_daemon.clone() {
+        #[cfg(windows)]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FreeConsole() -> i32;
+            }
+            // A login task may start a console executable; the daemon needs no terminal.
+            FreeConsole();
+        }
         return clash_shell::managed::run_daemon(root)
             .await
             .map_err(std::io::Error::other);

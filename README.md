@@ -61,7 +61,15 @@ The managed API binds to loopback with a generated secret. A separate free mixed
 
 Quitting the TUI leaves the managed core and its controller running. Subsequent launches reconnect using the saved mode. **Stop managed core** stops only the owned child; **Mode → External** changes the saved mode and leaves a running managed core alone. Returning to a saved backend also selects External mode. CLI host/port overrides use External for that run. Reload/Restart in Actions use the managed controller; upgrading its binary means stopping it, replacing/choosing the executable, then starting again. No automatic binary download or scheduled subscription update is installed.
 
-On macOS, **Backend → Managed → Start at login** enables or disables a user LaunchAgent for this managed directory. Enabling it requires a running managed core. It uses the current clash-shell executable and restores the saved core running/stopped state after login, without opening the TUI. Disabling login startup leaves the current controller and core running. Existing matching `local.clash-shell.managed` jobs are recognized; another directory’s job is preserved and reported as unavailable. Only one managed directory can own that login job. Linux and Windows show Unavailable for this setting.
+Managed mode opens on the main dashboard and connects automatically. Press `,` to open Settings when needed.
+
+**Backend → Managed → Start at login** enables or disables login startup for this managed directory on macOS, Linux and Windows. Enable it after selecting an absolute Mihomo executable path and starting the managed core. It restores the saved core running/stopped state after login, without opening the TUI. Enabling/disabling it never starts or stops the current core, and quitting the TUI keeps it running.
+
+- macOS uses a user LaunchAgent (`local.clash-shell.managed`).
+- Linux uses a systemd user service (`clash-shell-managed.service`) under `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`). It requires a working systemd user session; systems without one show Unavailable. No root access or lingering is enabled by the app.
+- Windows uses a Task Scheduler logon task for the current user (`ClashShell.Managed.<user SID>`), with no password or elevation. Windows PowerShell and Task Scheduler must be available. The task has no time limit or battery shutdown, and the background processes do not retain a console window.
+
+The setting reads actual OS state. Existing matching entries are reused; a different managed directory or an incompatible edited definition is preserved and reported as unavailable. One managed directory per OS user can own login startup. Moving the executable or managed directory requires updating its registration.
 
 ## Keys
 
@@ -180,8 +188,8 @@ CI runs formatting, Clippy and the test suite on Linux, macOS and Windows for `m
 To release, update the package version in `Cargo.toml` and `Cargo.lock`, commit and push `main`, then create and push a matching tag:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 The Release workflow also accepts an existing tag through **Run workflow**. If all builds succeeded but publishing failed, run **Publish built release** with that tag and the Release run ID to reuse the same verified artifacts without rebuilding. Tags containing a prerelease suffix produce prereleases. Publishing uses the workflow's built-in `GITHUB_TOKEN`; no personal token needs to be saved as a repository secret.

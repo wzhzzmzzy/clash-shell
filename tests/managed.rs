@@ -282,3 +282,47 @@ async fn managed_subscription_switch_persistent_settings_restart_and_external_is
     command(&restored, Command::Stop).await;
     subscription.abort();
 }
+
+#[tokio::test]
+async fn managed_startup_connects_without_opening_settings() {
+    use clash_shell::{
+        app::{Application, Options},
+        config::{Change, Store},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let _controller = Controller(tokio::spawn(managed::serve(root.clone())));
+    let _client = attach(&root).await;
+
+    for saved_mode in [true, false] {
+        let store = Store::new(dir.path().join(format!("client-{saved_mode}.json")));
+        let options = if saved_mode {
+            store
+                .save(Change::Managed {
+                    original: None,
+                    updated: Some(root.clone()),
+                })
+                .unwrap();
+            Options::default()
+        } else {
+            Options {
+                managed: true,
+                managed_dir: Some(root.clone()),
+                ..Options::default()
+            }
+        };
+
+        let mut a = Application::new(store, options);
+        assert!(a.overlay.is_none(), "Managed startup opened Settings");
+        until(&mut a, |a| a.managed.active && !a.managed.busy).await;
+        assert!(a.overlay.is_none(), "Managed connection opened Settings");
+        assert_eq!(a.managed.root, root);
+
+        support::settings_tab(&mut a, 5);
+        assert!(matches!(a.overlay, Some(Overlay::Backend(_))));
+        press(&mut a, K::Esc);
+        assert!(a.overlay.is_none());
+        assert!(a.managed.active);
+    }
+}
