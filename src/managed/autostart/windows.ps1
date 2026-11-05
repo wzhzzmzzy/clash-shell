@@ -21,15 +21,22 @@ try {
         $failure = 'Login startup belongs to another configuration or was edited; original preserved'
         $definition = $task.Definition
         $principal = $definition.Principal
-        $ownedUser = @($sid, $identity.Name)
+        # Task Scheduler may return a local short name instead of the registered SID.
+        function Test-CurrentUser([string]$userId) {
+            if ($userId -eq $sid) { return $true }
+            try {
+                $account = [Security.Principal.NTAccount]::new($userId)
+                return $account.Translate([Security.Principal.SecurityIdentifier]).Value -eq $sid
+            } catch { return $false }
+        }
         if ($definition.RegistrationInfo.Source -cne 'clash-shell managed login startup' -or
             $definition.Actions.Count -ne 1 -or $definition.Triggers.Count -ne 1 -or
-            $principal.UserId -notin $ownedUser -or $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0) { throw 'Foreign task' }
+            -not (Test-CurrentUser $principal.UserId) -or $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0) { throw 'Foreign task' }
         $action = $definition.Actions.Item(1)
         $trigger = $definition.Triggers.Item(1)
         if ($action.Type -ne 0 -or $action.Path -ine $request.executable -or
             $action.Arguments -cne $request.arguments -or $action.WorkingDirectory -ine $request.root -or
-            $trigger.Type -ne 9 -or $trigger.UserId -notin $ownedUser -or -not $trigger.Enabled) { throw 'Foreign task' }
+            $trigger.Type -ne 9 -or -not (Test-CurrentUser $trigger.UserId) -or -not $trigger.Enabled) { throw 'Foreign task' }
     }
     $failure = 'Cannot change Windows login startup for the current user'
     if ($request.action -eq 'enable' -and $null -eq $task) {
