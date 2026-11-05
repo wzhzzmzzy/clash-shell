@@ -38,7 +38,9 @@ def package(target, tag):
             with tarfile.open(archive, "w:gz") as bundle:
                 bundle.add(folder, arcname=stem)
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-    Path(str(archive) + ".sha256").write_text(f"{checksum}  {archive.name}\n")
+    Path(str(archive) + ".sha256").write_text(
+        f"{checksum}  {archive.name}\n", encoding="ascii", newline="\n"
+    )
     print(f"Packaged {archive.name}")
 
 
