@@ -108,16 +108,19 @@ async fn backend_tab_edits_external_connections_and_shows_only_managed_controls_
     assert!(fake.data.core_writes.lock().unwrap().is_empty());
 }
 async fn attach(root: &std::path::Path) -> Client {
-    tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            if let Ok(c) = Client::existing(root) {
-                if c.request(Command::Status).await.is_ok() {
-                    return c;
+    tokio::time::timeout(
+        Duration::from_secs(if cfg!(windows) { 20 } else { 6 }),
+        async {
+            loop {
+                if let Ok(c) = Client::existing(root) {
+                    if c.request(Command::Status).await.is_ok() {
+                        return c;
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
+        },
+    )
     .await
     .expect("managed controller ready")
 }

@@ -35,7 +35,7 @@ impl Manager {
             secret: self.state.secret.clone(),
         }
     }
-    fn status(&mut self) -> Status {
+    fn check_child(&mut self) {
         if self
             .child
             .as_mut()
@@ -44,7 +44,13 @@ impl Manager {
             self.child = None;
             self.message = "Managed core stopped unexpectedly; Start to retry".into();
         }
-        let startup = super::autostart::status(&self.store.root);
+    }
+    async fn status(&mut self) -> Status {
+        self.check_child();
+        let root = self.store.root.clone();
+        let startup = tokio::task::spawn_blocking(move || super::autostart::status(&root))
+            .await
+            .unwrap_or_else(|_| Err("Cannot inspect login startup".into()));
         Status {
             binary: self.state.binary.clone(),
             profiles: self.state.profiles.iter().map(Profile::info).collect(),
@@ -203,7 +209,7 @@ impl Manager {
         Ok(())
     }
     async fn command(&mut self, command: Command) -> Result<(), String> {
-        self.status();
+        self.check_child();
         let result = self.execute(command).await;
         self.store.cleanup_sources(&self.state);
         result
@@ -220,7 +226,10 @@ impl Manager {
                         "Set an absolute core executable path before enabling login startup".into(),
                     );
                 }
-                super::autostart::set(&self.store.root, enabled)?;
+                let root = self.store.root.clone();
+                tokio::task::spawn_blocking(move || super::autostart::set(&root, enabled))
+                    .await
+                    .map_err(|_| "Cannot change login startup")??;
                 self.message = if enabled {
                     "Login startup enabled · quitting this TUI keeps the core running"
                 } else {
@@ -470,7 +479,7 @@ async fn handle(
     let mut manager = service.manager.lock().await;
     let error = manager.command(command).await.err();
     Ok(Json(Reply {
-        status: manager.status(),
+        status: manager.status().await,
         error,
     }))
 }

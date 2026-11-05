@@ -115,7 +115,12 @@ impl Client {
         let response = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(if matches!(command, Command::Status) {
-                2
+                // The first Windows PowerShell / Task Scheduler query can take several seconds.
+                if cfg!(windows) {
+                    15
+                } else {
+                    2
+                }
             } else {
                 100
             }))
