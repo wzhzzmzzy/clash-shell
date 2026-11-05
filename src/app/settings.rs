@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::settings::{self as api, Kind, ACTIONS, CORE, TUN};
+use crate::backend::settings::{self as api, Kind, CORE, TUN};
 use crate::config::ColorScheme;
 use serde_json::Value;
 
@@ -9,10 +9,9 @@ pub const TABS: &[&str] = &[
     "Tests",
     "Logs",
     "Providers",
-    "Backends",
+    "Backend",
     "Actions",
     "Palette",
-    "Managed",
 ];
 pub struct PaletteForm {
     pub index: usize,
@@ -63,16 +62,15 @@ impl Overlay {
             Self::RoutingSettings(_) => Some(2),
             Self::LogSettings(_) => Some(3),
             Self::ProxyProviders => Some(4),
-            Self::Profiles(_) => Some(5),
             Self::Palette(_) => Some(7),
-            Self::Managed(_) => Some(8),
+            Self::Backend(_) => Some(5),
             _ => None,
         }
     }
 }
 impl Application {
     pub(super) fn settings_busy(&self) -> bool {
-        if matches!(&self.overlay, Some(Overlay::Managed(f)) if f.edit.is_some() || f.confirm.is_some())
+        if matches!(&self.overlay, Some(Overlay::Backend(f)) if f.edit.is_some() || f.confirm.is_some())
         {
             return true;
         }
@@ -101,9 +99,8 @@ impl Application {
                 self.overlay = Some(Overlay::ProxyProviders);
                 self.refresh_routing(true);
             }
-            5 => self.profiles(),
+            5 => self.open_backend(),
             7 => self.open_palette(),
-            8 => self.open_managed(),
             _ => {}
         }
         self.query_sync();
@@ -142,10 +139,6 @@ impl Application {
         }
         match key {
             K::Esc => self.overlay = None,
-            K::Down | K::Char('j') | K::Tab => {
-                form.index = (form.index + 1).min(ColorScheme::ALL.len() - 1)
-            }
-            K::Up | K::Char('k') | K::BackTab => form.index = form.index.saturating_sub(1),
             K::Enter | K::Char(' ') => {
                 let change = Change::ColorScheme {
                     original: form.original,
@@ -280,6 +273,11 @@ impl Application {
             return;
         };
         f.editing = false;
+        if self.managed.target && self.managed.client.is_none() {
+            self.runtime.status =
+                "Managed controller unavailable; reopen Backend to reconnect before saving".into();
+            return;
+        }
         let Some((b, session, epoch, serial, tx)) = self.runtime_start(true) else {
             return;
         };
@@ -330,7 +328,7 @@ impl Application {
                 return;
             }
             if (4..=6).contains(&index) {
-                self.runtime.status = "Managed executable is not overwritten; stop it and choose an updated binary in Managed".into();
+                self.runtime.status = "Managed executable is not overwritten; stop it and choose an updated binary in Backend".into();
                 return;
             }
         }
@@ -432,15 +430,8 @@ impl Application {
             }
             return;
         }
-        let count = if f.tab == 6 {
-            ACTIONS.len()
-        } else {
-            f.fields().len()
-        };
         match key.code {
             K::Esc => self.overlay = None,
-            K::Down | K::Char('j') | K::Tab => f.field = (f.field + 1) % count,
-            K::Up | K::Char('k') | K::BackTab => f.field = (f.field + count - 1) % count,
             K::Char('r') if f.tab != 6 => self.refresh_runtime(),
             K::Enter | K::Char(' ') if !self.runtime.busy && self.connected => {
                 if f.tab == 6 {

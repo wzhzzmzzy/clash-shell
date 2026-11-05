@@ -334,7 +334,17 @@ fn overview(theme: Theme, f: &mut Frame, a: &Application, area: Rect, full: bool
     text(
         f,
         right[1],
-        Line::styled("Traffic · last 120s", Style::default().fg(theme.muted)),
+        Line::styled(
+            format!(
+                "Traffic · last 120s · {} active",
+                if a.connected && a.connections.source.fresh(a.now) {
+                    a.connections.live.len().to_string()
+                } else {
+                    "—".into()
+                }
+            ),
+            Style::default().fg(theme.muted),
+        ),
     );
     let bands =
         Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(right[2]);
@@ -449,10 +459,17 @@ fn panel_shortcuts(theme: Theme, a: &Application, panel: u8) -> Line<'static> {
             &[
                 if a.routing.rules_column == 0 {
                     "<␣> refresh"
+                } else if a.routing.selection.is_some() {
+                    "<␣> disable"
                 } else {
                     "<␣> toggle"
                 },
                 "<i>nfo",
+                if a.routing.selection.is_some() {
+                    "<Esc> exit select"
+                } else {
+                    "<v> select"
+                },
                 "<↑> select <↓>",
                 "<←> move <→>",
             ],
@@ -483,17 +500,17 @@ fn panel_shortcuts(theme: Theme, a: &Application, panel: u8) -> Line<'static> {
         )
     }
 }
-fn overlay_shortcuts(theme: Theme, overlay: &Overlay) -> Line<'static> {
+fn overlay_shortcuts(theme: Theme, overlay: &Overlay, managed: bool) -> Line<'static> {
     border_shortcuts(
         theme,
         match overlay {
-            Overlay::Managed(f) if f.edit.is_some() => {
+            Overlay::Backend(f) if f.edit.is_some() => {
                 &["<Tab> field", "<↵> submit", "<Esc> cancel"]
             }
-            Overlay::Managed(f) if f.confirm.is_some() => {
+            Overlay::Backend(f) if f.confirm.is_some() => {
                 &["<←> Yes/No <→>", "<↵> confirm", "<Esc> cancel"]
             }
-            Overlay::Managed(_) => &[
+            Overlay::Backend(_) if managed => &[
                 "<←> tab <→>",
                 "<↵> choose",
                 "<u>pdate",
@@ -505,7 +522,7 @@ fn overlay_shortcuts(theme: Theme, overlay: &Overlay) -> Line<'static> {
             Overlay::Runtime(f) if f.confirm => &["<←> Yes/No <→>", "<↵> confirm", "<Esc> cancel"],
             Overlay::Runtime(f) if f.editing => &["<↵> save", "<Esc> cancel"],
             Overlay::Runtime(_) => &["<←> tab <→>", "<↑> item <↓>", "<↵> edit", "<Esc> close"],
-            Overlay::Profiles(_) => &[
+            Overlay::Backend(_) => &[
                 "<n> new",
                 "<e> edit",
                 "<↵> connect",
@@ -551,7 +568,7 @@ fn footer(theme: Theme, f: &mut Frame, a: &Application, area: Rect) {
     let editing = matches!(&a.overlay,Some(Overlay::Form(form)) if form.editing)
         || matches!(&a.overlay,Some(Overlay::RoutingSettings(form)) if form.editing)
         || matches!(&a.overlay,Some(Overlay::Runtime(form)) if form.editing)
-        || matches!(&a.overlay,Some(Overlay::Managed(form)) if form.edit.is_some());
+        || matches!(&a.overlay,Some(Overlay::Backend(form)) if form.edit.is_some());
     let notice = if editing {
         "Editing".to_string()
     } else if !a.notice.is_empty() {
@@ -674,7 +691,7 @@ fn overlay(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut 
     let rect = centered(area, 76, area.height.saturating_sub(6).min(28));
     let overlay = a.overlay.as_ref().unwrap();
     let title = match overlay {
-        Overlay::Managed(_) => " Managed core / configurations ",
+        Overlay::Backend(_) => " Backend ",
         Overlay::Palette(_) => " Color palette ",
         Overlay::Form(form) => {
             if form.temporary {
@@ -684,7 +701,6 @@ fn overlay(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut 
             }
         }
         Overlay::Runtime(_) => " Settings ",
-        Overlay::Profiles(_) => " Backends ",
         Overlay::ProxyProviders => " Proxy Providers ",
         Overlay::RoutingSettings(_) => " Proxy test / related connections ",
         Overlay::RoutingDetail(d) => &d.title,
@@ -694,7 +710,11 @@ fn overlay(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut 
         Overlay::LogSettings(_) => " Log subscription ",
     };
     f.render_widget(Clear, rect);
-    let b = border(theme, title, true).title_bottom(overlay_shortcuts(theme, overlay));
+    let b = border(theme, title, true).title_bottom(overlay_shortcuts(
+        theme,
+        overlay,
+        a.managed.active,
+    ));
     let mut inner = b.inner(rect);
     f.render_widget(b, rect);
     if let Some(tab) = overlay.settings_tab() {
@@ -703,7 +723,7 @@ fn overlay(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut 
         inner.height = inner.height.saturating_sub(2);
     }
     match overlay {
-        Overlay::Managed(form) => settings::managed(theme, f, a, form, inner, hits),
+        Overlay::Backend(form) => settings::backend(theme, f, a, form, inner, hits),
         Overlay::Palette(form) => settings::palette(theme, f, a, form, inner, hits),
         Overlay::ProxyProviders => routing::providers(theme, f, a, inner, hits),
         Overlay::RoutingSettings(form) => routing::settings(theme, f, a, form, inner, hits),
@@ -780,33 +800,6 @@ fn overlay(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut 
             }
         }
         Overlay::Runtime(form) => settings::runtime(theme, f, a, form, inner, hits),
-        Overlay::Profiles(index) => {
-            if a.config.profiles.is_empty() {
-                text(
-                    f,
-                    row(inner, 1),
-                    shortcuts(theme, "No saved backends · <n> new"),
-                );
-            }
-            let indices = a.setting_indices(5);
-            let capacity = inner.height.saturating_sub(2) as usize;
-            let position = indices.iter().position(|i| i == index).unwrap_or(0);
-            let offset = position.saturating_sub(capacity.saturating_sub(1));
-            for (position, &i) in indices.iter().enumerate().skip(offset).take(capacity) {
-                let profile = &a.config.profiles[i];
-                let rect = row(inner, 1 + (position - offset) as u16);
-                f.render_widget(
-                    Paragraph::new(format!(" {}  {}", profile.label, profile.backend.address()))
-                        .style(if *index == i {
-                            theme.selected()
-                        } else {
-                            Style::default()
-                        }),
-                    rect,
-                );
-                hits.push((rect, Hit::Profile(i)));
-            }
-        }
         Overlay::Connection(dialog) => {
             let parts = Layout::vertical([
                 Constraint::Length(1),
@@ -957,9 +950,10 @@ fn help_lines(theme: Theme) -> Vec<Line<'static>> {
         ("Home", "Start of edited text"),
         ("End", "End of edited text"),
         ("h/l · ←/→", "Settings: switch tabs; j/k · ↑/↓: select item"),
-        ("n", "Add backend in Backends"),
-        ("e", "Edit selected backend in Backends"),
+        ("n", "Add backend in Backend"),
+        ("e", "Edit selected backend in Backend"),
         ("␣", "Space: proxy expand/open/select; Rules refresh/toggle"),
+        ("v", "Rules: select range with movement; Space refreshes Providers / disables rules; Esc exits"),
         ("↵", "Never submits a proxy selection"),
         ("s", "Proxy: select subgroup for its parent"),
         ("e", "Proxy: test direct members; Providers: health check"),
@@ -1005,7 +999,8 @@ fn activity(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut
         let source = &a.connections.source;
         let status = match &source.state {
             SourceState::Stale(error) => format!("stale · {error}"),
-            state => format!("{} · {} active", state.label(), a.connections.live.len()),
+            SourceState::Live => format!("{} active", a.connections.live.len()),
+            state => state.label().to_string(),
         };
         text(
             f,
@@ -1067,8 +1062,12 @@ fn activity(theme: Theme, f: &mut Frame, a: &Application, area: Rect, hits: &mut
         let status = match &source.state {
             SourceState::Stale(error) => format!("stale · {error}"),
             state => format!(
-                "{} · {} · {} kept · {}",
-                state.label(),
+                "{}{} · {} kept · {}",
+                if state == &SourceState::Live {
+                    String::new()
+                } else {
+                    format!("{} · ", state.label())
+                },
                 a.log_subscription().level.as_str(),
                 a.logs.entries.len(),
                 if a.logs.follow {

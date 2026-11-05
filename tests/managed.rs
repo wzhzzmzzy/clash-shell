@@ -9,15 +9,15 @@ use std::{sync::Arc, time::Duration};
 use support::{app, press, snapshot, until, Fake};
 
 #[tokio::test]
-async fn external_mode_and_opening_managed_settings_do_not_create_or_start_anything() {
+async fn external_backend_settings_do_not_create_or_start_managed_core() {
     let fake = Fake::start("").await;
     let dir = tempfile::tempdir().unwrap();
     let mut a = app(&dir.path().join("client.json"), &fake.backend);
     until(&mut a, |a| a.connected).await;
     let original = a.target.clone();
     a.managed.root = dir.path().join("optional");
-    support::settings_tab(&mut a, 8);
-    assert!(matches!(a.overlay, Some(Overlay::Managed(_))));
+    support::settings_tab(&mut a, 5);
+    assert!(matches!(a.overlay, Some(Overlay::Backend(_))));
     for (w, h) in [(80, 24), (120, 36)] {
         let screen = snapshot(&a, w, h);
         assert!(screen.contains("Managed"));
@@ -33,6 +33,79 @@ async fn external_mode_and_opening_managed_settings_do_not_create_or_start_anyth
     press(&mut a, K::Char('q'));
     assert!(a.overlay.is_none());
     assert!(!a.quit);
+}
+
+#[tokio::test]
+async fn backend_tab_edits_external_connections_and_shows_only_managed_controls_in_managed_mode() {
+    use clash_shell::{
+        app::{managed::BackendForm, settings::TABS},
+        config::{Change, Profile, Store},
+    };
+    let fake = Fake::start("hidden-secret").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.json");
+    Store::new(path.clone())
+        .save(Change::Upsert {
+            original: None,
+            updated: Box::new(Profile {
+                id: "external".into(),
+                label: "Saved external".into(),
+                backend: fake.backend.clone(),
+            }),
+            previous_last: None,
+        })
+        .unwrap();
+    let mut a = app(&path, &fake.backend);
+    until(&mut a, |a| a.connected).await;
+    support::settings_tab(&mut a, 5);
+    assert_eq!(
+        TABS,
+        &[
+            "Core",
+            "TUN",
+            "Tests",
+            "Logs",
+            "Providers",
+            "Backend",
+            "Actions",
+            "Palette"
+        ]
+    );
+    let screen = snapshot(&a, 80, 24);
+    assert!(screen.contains("Saved external"));
+    assert!(!screen.contains("hidden-secret"));
+    assert!(!screen.contains("Start at login"));
+    press(&mut a, K::Down);
+    press(&mut a, K::Down);
+    press(&mut a, K::Char('e'));
+    assert!(
+        matches!(&a.overlay, Some(Overlay::Form(f)) if f.fields[2] == fake.backend.host && f.fields[4] == "hidden-secret")
+    );
+    press(&mut a, K::Esc);
+    a.managed.active = true;
+    // A pre-upgrade controller omits startup fields. The new UI must not invent an On/Off value.
+    a.managed.status = Some(
+        serde_json::from_value(json!({
+            "binary": "/custom/mihomo", "profiles": [], "current": null,
+            "backend": null, "message": ""
+        }))
+        .unwrap(),
+    );
+    a.overlay = Some(Overlay::Backend(BackendForm::default()));
+    for (w, h) in [(80, 24), (120, 36)] {
+        let screen = snapshot(&a, w, h);
+        assert!(screen.contains("Core executable"));
+        assert!(screen.contains("Start at login"));
+        assert!(screen.contains("Unavailable"));
+        assert!(!screen.contains("Saved external"));
+    }
+    for _ in 0..6 {
+        press(&mut a, K::Down);
+    }
+    press(&mut a, K::Enter);
+    assert!(!a.managed.busy);
+    assert!(a.managed.message.contains("upgrading"));
+    assert!(fake.data.core_writes.lock().unwrap().is_empty());
 }
 async fn attach(root: &std::path::Path) -> Client {
     tokio::time::timeout(Duration::from_secs(6), async {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::ResultKey;
 use crate::backend::routing::{Provider, Proxy};
 
 fn clean(a: &Application, s: &str) -> String {
@@ -23,10 +24,10 @@ fn delay(theme: Theme, a: &Application, name: &str) -> (String, Color) {
             match ms {
                 Some(0) => ("failed".into(), theme.muted),
                 Some(ms) => (format!("{ms} ms"), delay_color(theme, ms)),
-                None => ("untested".into(), theme.muted),
+                None => (String::new(), theme.muted),
             }
         }
-        Err(e) => (e, theme.warning),
+        Err(_) => ("unknown".into(), theme.warning),
     }
 }
 fn delay_color(theme: Theme, ms: u64) -> Color {
@@ -59,10 +60,14 @@ fn preview(theme: Theme, a: &Application, g: &Proxy, width: u16) -> Vec<Line<'st
             })
             .collect();
     }
-    let mut bands = [0usize; 4];
+    let mut bands = [0usize; 6];
     for n in members {
         let (label, c) = delay(theme, a, n);
-        bands[if !label.ends_with(" ms") {
+        bands[if label.is_empty() {
+            5
+        } else if label == "unknown" {
+            4
+        } else if label == "failed" {
             3
         } else if c == theme.success {
             0
@@ -74,7 +79,14 @@ fn preview(theme: Theme, a: &Application, g: &Proxy, width: u16) -> Vec<Line<'st
             3
         }] += 1;
     }
-    let colors = [theme.success, theme.warning, theme.error, theme.muted];
+    let colors = [
+        theme.success,
+        theme.warning,
+        theme.error,
+        theme.muted,
+        theme.warning,
+        theme.muted,
+    ];
     let mut spans = vec![Span::raw(" ")];
     let (mut total, mut used) = (0, 0);
     for (i, n) in bands.iter().enumerate() {
@@ -86,14 +98,31 @@ fn preview(theme: Theme, a: &Application, g: &Proxy, width: u16) -> Vec<Line<'st
         ));
         used = end;
     }
+    let up = format!(" {} up", bands[..3].iter().sum::<usize>());
+    let mut counts = Vec::new();
+    if bands[3] > 0 {
+        counts.push(format!("{} failed", bands[3]));
+    }
+    if bands[4] > 0 {
+        counts.push(format!("{} unknown", bands[4]));
+    }
+    let summary = counts.join(" · ");
+    if summary.len() > width as usize {
+        return counts
+            .into_iter()
+            .map(|s| Line::styled(s, Style::default().fg(theme.muted)))
+            .collect();
+    }
+    if !summary.is_empty() {
+        spans.insert(
+            0,
+            Span::styled(up.clone(), Style::default().fg(theme.muted)),
+        );
+    }
     vec![
         Line::from(spans),
         Line::styled(
-            format!(
-                " {} up · {} failed/unknown",
-                members.len() - bands[3],
-                bands[3]
-            ),
+            if summary.is_empty() { up } else { summary },
             Style::default().fg(theme.muted),
         ),
     ]
@@ -171,20 +200,22 @@ pub(super) fn proxy(
     if area.height == 0 {
         return;
     }
-    let status = format!(
-        "{} · Providers {}{}",
-        source_label(&a.routing.proxies),
-        source_label(&a.routing.proxy_providers),
-        a.routing
-            .busy
-            .as_ref()
-            .map(|s| format!(" · {s}…"))
-            .unwrap_or_default()
-    );
+    let mut status = Vec::new();
+    for (name, source) in [
+        ("Proxies", &a.routing.proxies),
+        ("Providers", &a.routing.proxy_providers),
+    ] {
+        if source.state != SourceState::Live {
+            status.push(format!("{name} {}", source_label(source)));
+        }
+    }
+    if let Some(busy) = &a.routing.busy {
+        status.push(format!("{busy}…"));
+    }
     text(
         f,
         row(area, 0),
-        Line::styled(status, Style::default().fg(theme.muted)),
+        Line::styled(status.join(" · "), Style::default().fg(theme.muted)),
     );
     let area = Rect::new(
         area.x,
@@ -410,7 +441,11 @@ pub(super) fn rules(
         f,
         row(parts[0], 1),
         Line::styled(
-            source_label(&a.routing.rule_providers_source),
+            if a.routing.selection.as_ref().is_some_and(|s| s.column == 0) {
+                format!("Select · {} selected", a.selected_rules().len())
+            } else {
+                source_label(&a.routing.rule_providers_source)
+            },
             Style::default().fg(theme.source(&a.routing.rule_providers_source.state)),
         ),
     );
@@ -418,7 +453,11 @@ pub(super) fn rules(
         f,
         row(parts[1], 1),
         Line::styled(
-            source_label(&a.routing.rules_source),
+            if a.routing.selection.as_ref().is_some_and(|s| s.column == 1) {
+                format!("Select · {} selected", a.selected_rules().len())
+            } else {
+                source_label(&a.routing.rules_source)
+            },
             Style::default().fg(theme.source(&a.routing.rules_source.state)),
         ),
     );
@@ -431,15 +470,23 @@ pub(super) fn rules(
     for (i, n) in provider_names.iter().enumerate().skip(offset).take(cap) {
         let p = &a.routing.rule_providers[n];
         let rect = row(parts[0], (i - offset + 3) as u16);
+        let selected = a
+            .selected_rules()
+            .contains(&ResultKey::RuleProvider(n.clone()));
         let value = format!(
-            "{} {} {}",
+            "{}{} {} {}",
+            if a.routing.selection.is_some() && index == i {
+                "›"
+            } else {
+                " "
+            },
             clean(a, n),
             p.rule_count.map_or("—".into(), |n| n.to_string()),
             short_date(p.updated_at.as_deref())
         );
         f.render_widget(
             Paragraph::new(value).style(
-                if a.focus == 3 && a.routing.rules_column == 0 && index == i {
+                if a.focus == 3 && a.routing.rules_column == 0 && (index == i || selected) {
                     theme.selected()
                 } else {
                     Style::default()
@@ -463,9 +510,19 @@ pub(super) fn rules(
     let offset = selected_index.saturating_sub(cap.saturating_sub(1));
     let rows = rule_indices.iter().skip(offset).take(cap).map(|&i| {
         let r = &a.routing.rules[i];
-        let focused = a.focus == 3 && a.routing.rules_column == 1 && a.routing.rule == i;
+        let cursor = a.focus == 3 && a.routing.rules_column == 1 && a.routing.rule == i;
+        let focused = cursor || a.selected_rules().contains(&ResultKey::rule(r));
         Row::new(vec![
-            Cell::from(r.index.to_string()).style(Style::default().fg(if focused {
+            Cell::from(format!(
+                "{}{}",
+                if a.routing.selection.is_some() && cursor {
+                    "›"
+                } else {
+                    ""
+                },
+                r.index
+            ))
+            .style(Style::default().fg(if focused {
                 theme.selection_fg
             } else {
                 theme.muted
@@ -610,7 +667,7 @@ pub(super) fn providers(
         let last = a
             .routing
             .results
-            .get(n)
+            .get(&ResultKey::ProxyProvider(n.clone()))
             .map(|s| format!(" · {}", clean(a, s)))
             .unwrap_or_default();
         let lines = vec![
@@ -651,6 +708,7 @@ pub(super) fn providers(
         text(f, row(inner, 3), "No proxy providers".to_string());
     }
 }
+
 pub(super) fn settings(
     theme: Theme,
     f: &mut Frame,
@@ -717,5 +775,61 @@ pub(super) fn settings(
     }
     if form.busy {
         text(f, row(inner, 9), "Saving…".to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::Options, backend::routing::Catalog, config::Store};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn delay_labels_distinguish_failure_unknown_and_untested_even_in_narrow_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Application::new(
+            Store::new(dir.path().join("config.json")),
+            Options::default(),
+        );
+        let mut names: Vec<_> = (0..30).map(|i| format!("node-{i}")).collect();
+        let mut nodes: Vec<_> = names
+            .iter()
+            .map(|n| json!({"name":n,"type":"Direct","history":[{"delay":10}]}))
+            .collect();
+        nodes[0]["history"] = json!([{ "delay":0 }]);
+        nodes[1]["history"] = json!([]);
+        names.push("missing".into());
+        a.routing.catalog = Catalog::new(
+            serde_json::from_value(
+                json!({"group":{"name":"group","type":"Selector","all":names,"now":"node-2"}}),
+            )
+            .unwrap(),
+            serde_json::from_value(json!({"p":{"name":"p","vehicleType":"File","proxies":nodes}}))
+                .unwrap(),
+        );
+        let theme = Theme::from(a.color_scheme());
+        assert_eq!(delay(theme, &a, "node-0").0, "failed");
+        assert_eq!(delay(theme, &a, "node-1").0, "");
+        assert_eq!(delay(theme, &a, "missing").0, "unknown");
+        let summary = preview(theme, &a, &a.routing.catalog.proxies["group"], 22)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            summary.contains("1 failed") && summary.contains("1 unknown"),
+            "{summary}"
+        );
+        assert!(!summary.contains("untested"));
+        a.routing.catalog.proxies.get_mut("group").unwrap().all = Some(vec!["node-2".into(); 30]);
+        let summary = preview(theme, &a, &a.routing.catalog.proxies["group"], 22)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !summary.contains("failed") && !summary.contains("unknown"),
+            "{summary}"
+        );
     }
 }

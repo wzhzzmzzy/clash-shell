@@ -100,9 +100,14 @@ pub(super) fn private_file(path: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .open(path)
-        .map_err(|_| "Cannot open managed file".into())
+    let file = options.open(path).map_err(|_| "Cannot open managed file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| "Cannot protect managed file")?;
+    }
+    Ok(file)
 }
 pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temp =
@@ -124,7 +129,7 @@ impl ManagedStore {
                 let name = entry
                     .map_err(|_| "Cannot read managed directory")?
                     .file_name();
-                if !["controller.log", "controller.lock"]
+                if !["controller.log", "controller.log.1", "controller.lock"]
                     .iter()
                     .any(|s| name == *s)
                 {

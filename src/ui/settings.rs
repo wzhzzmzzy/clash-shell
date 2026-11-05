@@ -299,11 +299,11 @@ pub(super) fn runtime(
     );
 }
 
-pub(super) fn managed(
+pub(super) fn backend(
     theme: Theme,
     f: &mut Frame,
     a: &Application,
-    form: &crate::app::managed::ManagedForm,
+    form: &crate::app::managed::BackendForm,
     area: Rect,
     hits: &mut Vec<(Rect, Hit)>,
 ) {
@@ -314,7 +314,7 @@ pub(super) fn managed(
             if a.managed.active {
                 "Managed · core keeps running after this TUI closes"
             } else {
-                "Optional · External remains the default"
+                "External · Connect to an existing core"
             },
             Style::default().fg(theme.muted),
         ),
@@ -344,7 +344,7 @@ pub(super) fn managed(
                     },
                 ),
             );
-            hits.push((rect, Hit::ManagedInput(i)));
+            hits.push((rect, Hit::BackendInput(i)));
             if edit.field == i {
                 f.set_cursor_position((rect.x + 12 + cursor as u16, rect.y));
             }
@@ -358,8 +358,8 @@ pub(super) fn managed(
             ),
         );
     } else {
-        let rows = a.managed_rows();
-        let indices = a.setting_indices(8);
+        let rows = a.backend_rows();
+        let indices = a.setting_indices(5);
         let capacity = area.height.saturating_sub(5) as usize;
         let position = indices.iter().position(|i| *i == form.index).unwrap_or(0);
         let offset = position.saturating_sub(capacity.saturating_sub(1));
@@ -377,7 +377,7 @@ pub(super) fn managed(
                     },
                 ),
             );
-            hits.push((rect, Hit::ManagedRow(i)));
+            hits.push((rect, Hit::BackendRow(i)));
         }
     }
     let message = if form.confirm.is_some() {
@@ -396,6 +396,10 @@ pub(super) fn managed(
         )
     } else if a.managed.busy {
         "Working…".into()
+    } else if !a.managed.active {
+        a.config_error
+            .clone()
+            .unwrap_or_else(|| "Select a connection · e edits its address and secret".into())
     } else if !a.managed.message.is_empty() {
         a.managed.message.clone()
     } else {

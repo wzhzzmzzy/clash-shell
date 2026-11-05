@@ -348,6 +348,8 @@ async fn switching_backend_cancels_old_action_and_does_not_close_old_connections
         .unwrap();
     press(&mut a, K::Char(','));
     support::settings_tab(&mut a, 5);
+    press(&mut a, K::Down);
+    press(&mut a, K::Down);
     press(&mut a, K::Enter);
     until(&mut a, |a| {
         a.connected
@@ -493,7 +495,7 @@ async fn settings_cjk_and_escape_follow_visible_context() {
     press(&mut a, K::Char('，'));
     assert!(matches!(a.overlay, Some(Overlay::Runtime(_))));
     support::settings_tab(&mut a, 5);
-    assert!(matches!(a.overlay, Some(Overlay::Profiles(_))));
+    assert!(matches!(a.overlay, Some(Overlay::Backend(_))));
     press(&mut a, K::Char('n'));
     press(&mut a, K::Tab);
     press(&mut a, K::Enter);

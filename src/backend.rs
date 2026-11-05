@@ -263,46 +263,91 @@ pub async fn close_connection(backend: &Backend, id: &str) -> CloseResult {
         Ok(c) => c,
         Err(e) => return CloseResult::Rejected(e),
     };
-    let read = || async { connections(get(&client, backend, "/connections").await?) };
-    match read().await {
-        Ok(rows) if !rows.iter().any(|c| c.id == id) => return CloseResult::AlreadyClosed,
-        Err(e) => return CloseResult::Rejected(e),
-        _ => {}
-    }
-    let mut url = match backend.url("/connections", false) {
-        Ok(url) => url,
-        Err(_) => return CloseResult::Rejected(Failure::InvalidData),
-    };
-    match url.path_segments_mut() {
-        Ok(mut path) => {
-            path.push(id);
+    close_connections(&client, backend, &[id.to_owned()])
+        .await
+        .remove(0)
+}
+
+pub(super) async fn close_connections(
+    client: &Client,
+    backend: &Backend,
+    ids: &[String],
+) -> Vec<CloseResult> {
+    use futures_util::{stream, StreamExt};
+    let read = || async { connections(get(client, backend, "/connections").await?) };
+    let active = match read().await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<std::collections::HashSet<_>>(),
+        Err(e) => {
+            return ids
+                .iter()
+                .map(|_| CloseResult::Rejected(e.clone()))
+                .collect()
         }
-        Err(_) => return CloseResult::Rejected(Failure::InvalidData),
+    };
+    let results: Vec<_> = stream::iter(ids.iter().cloned().map(|id| {
+        let active = &active;
+        async move {
+            if !active.contains(&id) {
+                return CloseResult::AlreadyClosed;
+            }
+            match delete_connection(client, backend, &id).await {
+                Ok(()) => CloseResult::Closed,
+                Err(error)
+                    if matches!(
+                        error,
+                        Failure::Timeout | Failure::Transport | Failure::InvalidData
+                    ) =>
+                {
+                    CloseResult::Unknown(error)
+                }
+                Err(error) => CloseResult::Rejected(error),
+            }
+        }
+    }))
+    .buffered(5)
+    .collect()
+    .await;
+    if !results.iter().any(|r| matches!(r, CloseResult::Closed)) {
+        return results;
     }
-    let result = match client
+    let after = read().await.map(|rows| {
+        rows.into_iter()
+            .map(|c| c.id)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    results
+        .into_iter()
+        .zip(ids)
+        .map(|(result, id)| {
+            if !matches!(result, CloseResult::Closed) {
+                return result;
+            }
+            match &after {
+                Ok(ids) if ids.contains(id) => CloseResult::StillOpen,
+                Ok(_) => CloseResult::Closed,
+                Err(error) => CloseResult::SyncFailed(error.clone()),
+            }
+        })
+        .collect()
+}
+
+async fn delete_connection(client: &Client, backend: &Backend, id: &str) -> Result<(), Failure> {
+    let mut url = backend
+        .url("/connections", false)
+        .map_err(|_| Failure::InvalidData)?;
+    url.path_segments_mut()
+        .map_err(|_| Failure::InvalidData)?
+        .push(id);
+    let response = client
         .delete(url)
         .timeout(Duration::from_secs(15))
         .send()
         .await
-    {
-        Ok(response) => body(response).await,
-        Err(error) => Err(http_failure(error)),
-    };
-    if let Err(error) = result {
-        return if matches!(
-            error,
-            Failure::Timeout | Failure::Transport | Failure::InvalidData
-        ) {
-            CloseResult::Unknown(error)
-        } else {
-            CloseResult::Rejected(error)
-        };
-    }
-    match read().await {
-        Ok(rows) if rows.iter().any(|c| c.id == id) => CloseResult::StillOpen,
-        Ok(_) => CloseResult::Closed,
-        Err(error) => CloseResult::SyncFailed(error),
-    }
+        .map_err(http_failure)?;
+    body(response).await.map(|_| ())
 }
 
 async fn probe_with(client: &Client, backend: &Backend) -> Result<Core, Failure> {

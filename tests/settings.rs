@@ -23,7 +23,7 @@ async fn tabs_edit_readback_conflict_validation_and_tun_preservation() {
         "Tests",
         "Logs",
         "Providers",
-        "Backends",
+        "Backend",
         "Actions",
     ] {
         assert!(screen.contains(label), "{screen}");
@@ -176,6 +176,8 @@ async fn changing_backend_discards_pending_runtime_result_without_replay() {
     press(&mut a, K::Enter);
     first.data.requested("PATCH /configs").await;
     support::settings_tab(&mut a, 5);
+    press(&mut a, K::Down);
+    press(&mut a, K::Down);
     press(&mut a, K::Enter);
     until(&mut a, |a| {
         a.connected && a.target.as_ref() == Some(&second.backend)

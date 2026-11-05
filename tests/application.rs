@@ -171,7 +171,7 @@ async fn individual_stream_failure_preserves_other_stream_and_reconnects() {
     assert_eq!(app.history.back().unwrap().down, Some(8192.0));
     press(&mut app, K::Char('?'));
     press(&mut app, K::Char(','));
-    assert!(snapshot(&app, 120, 36).contains("Backends"));
+    assert!(snapshot(&app, 120, 36).contains("Backend"));
 }
 
 #[tokio::test]
@@ -248,7 +248,7 @@ async fn full_http_body_has_deadline_and_form_remains_usable() {
     .await;
     assert!(snapshot(&app, 80, 24).contains("timed out"));
     press(&mut app, K::Char(','));
-    assert!(snapshot(&app, 80, 24).contains("Backends"));
+    assert!(snapshot(&app, 80, 24).contains("Backend"));
 }
 
 #[tokio::test]

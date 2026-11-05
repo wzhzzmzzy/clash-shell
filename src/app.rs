@@ -14,7 +14,7 @@ use crossterm::event::{
     KeyCode as K, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-pub use routing::{Routing, RoutingDetail, RoutingSettings};
+pub use routing::{ResultKey, Routing, RoutingDetail, RoutingSettings};
 pub use settings::{Runtime, RuntimeForm};
 use std::{
     collections::VecDeque,
@@ -73,7 +73,7 @@ impl SourceState {
     pub fn label(&self) -> &str {
         match self {
             Self::Loading => "Loading",
-            Self::Live => "Live",
+            Self::Live => "",
             Self::Stale(_) => "stale",
             Self::Unsupported => "Unsupported",
         }
@@ -123,7 +123,7 @@ impl<T> Metric<T> {
         self.received = Some(at);
         self.state = SourceState::Live;
     }
-    fn fresh(&self, now: Instant) -> bool {
+    pub(crate) fn fresh(&self, now: Instant) -> bool {
         self.state == SourceState::Live
             && self
                 .received
@@ -152,7 +152,6 @@ pub enum Hit {
     Toggle(usize),
     Tab(Tab),
     FormField(usize),
-    Profile(usize),
     Connect,
     ConnectionRow(String),
     LogRow(u64),
@@ -166,8 +165,8 @@ pub enum Hit {
     Setting(usize),
     RuntimeField(usize),
     Palette(usize),
-    ManagedRow(usize),
-    ManagedInput(usize),
+    BackendRow(usize),
+    BackendInput(usize),
 }
 
 pub struct Form {
@@ -282,11 +281,10 @@ fn edit_text(text: &mut String, cursor: &mut usize, key: KeyEvent) {
 }
 
 pub enum Overlay {
-    Managed(managed::ManagedForm),
+    Backend(managed::BackendForm),
     Palette(settings::PaletteForm),
     Runtime(RuntimeForm),
     Form(Box<Form>),
-    Profiles(usize),
     Help,
     Connection(Box<ConnectionDialog>),
     LogDetail(LogDetail),
@@ -503,7 +501,7 @@ impl Application {
             app.config.managed_root.clone().map(Ok)
         };
         if let Some(root) = managed_root {
-            app.overlay = Some(Overlay::Managed(managed::ManagedForm::default()));
+            app.overlay = Some(Overlay::Backend(managed::BackendForm::default()));
             match root {
                 Ok(root) => app.enable_managed(root, options.core_binary.clone()),
                 Err(e) => app.managed.message = e,
@@ -569,6 +567,27 @@ impl Application {
         if let Some(task) = self.candidate_task.take() {
             task.abort();
         }
+    }
+    fn disconnected(&mut self) {
+        self.cancel_close();
+        self.routing_disconnected();
+        self.cancel_runtime();
+        self.connected = false;
+        self.break_history = true;
+        self.traffic.state = SourceState::Stale("Backend disconnected".into());
+        self.memory.state = SourceState::Stale("Backend disconnected".into());
+        self.connections.source.state = SourceState::Stale("Backend disconnected".into());
+        self.logs.source.state = SourceState::Stale("Backend disconnected".into());
+    }
+    fn unbind(&mut self) {
+        self.session_task = None;
+        self.session += 1;
+        self.disconnected();
+        self.target = None;
+        self.active_profile = None;
+        self.target_label.clear();
+        self.core = None;
+        self.managed.target = false;
     }
     fn bind(&mut self, backend: Backend, profile: Option<Profile>, core: Option<Core>) {
         self.managed.target = false;
@@ -697,17 +716,9 @@ impl Application {
                 }
             }
             Update::Disconnected(error) => {
-                self.cancel_close();
-                self.routing_disconnected();
-                self.cancel_runtime();
+                self.disconnected();
                 self.epoch = event.epoch;
-                self.connected = false;
                 self.connection_error = Some(error.to_string());
-                self.break_history = true;
-                self.traffic.state = SourceState::Stale("Backend disconnected".into());
-                self.memory.state = SourceState::Stale("Backend disconnected".into());
-                self.connections.source.state = SourceState::Stale("Backend disconnected".into());
-                self.logs.source.state = SourceState::Stale("Backend disconnected".into());
                 if self.core.is_none() && self.overlay.is_none() {
                     if let Some(backend) = &self.target {
                         let mut form = Form::new(
@@ -1043,22 +1054,6 @@ impl Application {
         }
     }
 
-    fn profiles(&mut self) {
-        self.cancel_candidate();
-        // Reopen against the latest configuration so a reported conflict is recoverable.
-        match self.store.load() {
-            Ok(config) => {
-                self.config = config;
-                self.config_error = None;
-                self.sync_log_level();
-            }
-            Err(error) => {
-                self.notice = error.clone();
-                self.config_error = Some(error);
-            }
-        }
-        self.overlay = Some(Overlay::Profiles(0));
-    }
     fn select_profile(&mut self, index: usize) {
         if self.managed.busy {
             self.notice = "Wait for the managed operation to finish".into();
@@ -1098,15 +1093,15 @@ impl Application {
                 || matches!(&self.overlay, Some(Overlay::Form(f)) if f.editing)
                 || matches!(&self.overlay, Some(Overlay::RoutingSettings(f)) if f.editing)
                 || matches!(&self.overlay, Some(Overlay::Runtime(f)) if f.editing)
-                || matches!(&self.overlay, Some(Overlay::Managed(f)) if f.edit.is_some());
+                || matches!(&self.overlay, Some(Overlay::Backend(f)) if f.edit.is_some());
             match shortcut_code(key.code) {
                 K::Esc => {}
                 K::Char('q') if !editing => {}
                 _ => return,
             }
         }
-        if matches!(&self.overlay, Some(Overlay::Managed(f)) if f.edit.is_some()) {
-            self.managed_key(key);
+        if matches!(&self.overlay, Some(Overlay::Backend(f)) if f.edit.is_some()) {
+            self.backend_key(key);
             return;
         }
         if self.query.editing {
@@ -1141,12 +1136,15 @@ impl Application {
         if self.overlay.is_some() && key.code == K::Char('q') {
             key.code = K::Esc;
         }
-        if matches!(&self.overlay, Some(Overlay::Managed(f)) if f.confirm.is_some()) {
-            self.managed_key(key);
+        if matches!(&self.overlay, Some(Overlay::Backend(f)) if f.confirm.is_some()) {
+            self.backend_key(key);
             return;
         }
         if matches!(&self.overlay, Some(Overlay::Runtime(f)) if f.confirm) {
             self.runtime_key(key);
+            return;
+        }
+        if key.code == K::Esc && self.overlay.is_none() && self.routing.selection.take().is_some() {
             return;
         }
         if self.query_key(key) {
@@ -1206,7 +1204,7 @@ impl Application {
             0
         };
         match &mut self.overlay {
-            Some(Overlay::Managed(_)) => self.managed_key(key),
+            Some(Overlay::Backend(_)) => self.backend_key(key),
             Some(Overlay::Palette(_)) => self.palette_key(key.code),
             Some(Overlay::Runtime(_)) => self.runtime_key(key),
             Some(Overlay::Form(form)) => match key.code {
@@ -1218,27 +1216,6 @@ impl Application {
                 K::BackTab | K::Up | K::Char('k') => form.field = (form.field + 5) % 6,
                 K::Enter if form.field < 5 => form.edit(),
                 K::Enter | K::Char(' ') if form.field == 5 => self.submit(),
-                _ => {}
-            },
-            Some(Overlay::Profiles(index)) => match key.code {
-                K::Esc => self.overlay = None,
-                K::Down | K::Char('j') => {
-                    *index = (*index + 1).min(self.config.profiles.len().saturating_sub(1))
-                }
-                K::Up | K::Char('k') => *index = index.saturating_sub(1),
-                K::Char('n') => {
-                    self.overlay = Some(Overlay::Form(Form::new(None, Backend::default(), false)))
-                }
-                K::Char('e') => {
-                    if let Some(p) = self.config.profiles.get(*index).cloned() {
-                        self.overlay =
-                            Some(Overlay::Form(Form::new(Some(p.clone()), p.backend, false)));
-                    }
-                }
-                K::Enter | K::Char(' ') => {
-                    let i = *index;
-                    self.select_profile(i);
-                }
                 _ => {}
             },
             Some(Overlay::RoutingSettings(_)) => self.routing_settings_key(key),
@@ -1299,12 +1276,6 @@ impl Application {
             },
             Some(Overlay::LogSettings(form)) => match key.code {
                 K::Esc if !form.busy => self.overlay = None,
-                K::Down | K::Char('j') | K::Tab if !form.busy => {
-                    form.index = (form.index + 1).min(4)
-                }
-                K::Up | K::Char('k') | K::BackTab if !form.busy => {
-                    form.index = form.index.saturating_sub(1)
-                }
                 K::Enter | K::Char(' ') => self.save_log_level(),
                 _ => {}
             },
@@ -1359,6 +1330,7 @@ impl Application {
         }
     }
     fn open_tab(&mut self, tab: Tab) {
+        self.routing.selection = None;
         self.g_prefix = None;
         match tab {
             Tab::Connections | Tab::Logs => {
@@ -1428,15 +1400,15 @@ impl Application {
             }
         }
         match hit.clone() {
-            Hit::ManagedRow(index) => {
-                if let Some(Overlay::Managed(f)) = &mut self.overlay {
+            Hit::BackendRow(index) => {
+                if let Some(Overlay::Backend(f)) = &mut self.overlay {
                     if f.edit.is_none() && f.confirm.is_none() {
                         f.index = index;
                     }
                 }
             }
-            Hit::ManagedInput(index) => {
-                if let Some(Overlay::Managed(f)) = &mut self.overlay {
+            Hit::BackendInput(index) => {
+                if let Some(Overlay::Backend(f)) = &mut self.overlay {
                     if let Some(edit) = &mut f.edit {
                         edit.field = index;
                         edit.cursor = edit.fields[index].len();
@@ -1507,11 +1479,6 @@ impl Application {
                 }
             }
             Hit::Connect => self.submit(),
-            Hit::Profile(index) => {
-                if let Some(Overlay::Profiles(selected)) = &mut self.overlay {
-                    *selected = index;
-                }
-            }
             Hit::ConnectionRow(id) if self.overlay.is_none() => {
                 if let Some(index) = self.connections.rows().iter().position(|r| r.data.id == id) {
                     self.focus = 2;

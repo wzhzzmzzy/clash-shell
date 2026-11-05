@@ -1,6 +1,5 @@
 use super::{body, client, connections, get, http_failure, CloseResult, Failure};
 use crate::config::{Backend, RoutingPreferences};
-use futures_util::{stream, StreamExt};
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,6 +88,7 @@ pub struct MemberSource {
 pub struct Catalog {
     pub proxies: Proxies,
     pub providers: Providers,
+    sources: BTreeMap<String, Vec<(Option<String>, usize)>>,
 }
 impl Catalog {
     pub fn groups(&self) -> Vec<&Proxy> {
@@ -122,42 +122,57 @@ impl Catalog {
         }
         ordered
     }
-    pub fn resolve(&self, name: &str) -> Result<MemberSource, String> {
-        let mut found = Vec::new();
-        if self.proxies.contains_key(name) {
-            found.push(MemberSource {
-                provider: None,
-                name: name.into(),
-            });
-        }
+    pub fn new(proxies: Proxies, providers: Providers) -> Self {
+        let mut catalog = Self {
+            proxies,
+            providers,
+            sources: BTreeMap::new(),
+        };
+        catalog.reindex();
+        catalog
+    }
+    pub fn reindex(&mut self) {
+        self.sources.clear();
         for (provider, p) in &self.providers {
             if p.vehicle == "Compatible" {
                 continue;
             }
-            for node in &p.proxies {
-                if node.name == name {
-                    found.push(MemberSource {
-                        provider: Some(provider.clone()),
-                        name: name.into(),
-                    });
-                }
+            for (index, node) in p.proxies.iter().enumerate() {
+                self.sources
+                    .entry(node.name.clone())
+                    .or_default()
+                    .push((Some(provider.clone()), index));
             }
         }
-        match found.len() {
-            1 => Ok(found.remove(0)),
-            0 => Err("Source unavailable".into()),
-            _ => Err("Ambiguous source".into()),
-        }
+    }
+    pub fn resolve(&self, name: &str) -> Result<MemberSource, String> {
+        let sources = self
+            .sources
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let provider = match (self.proxies.contains_key(name), sources) {
+            (true, []) => None,
+            (false, [(provider, _)]) => provider.clone(),
+            (false, []) => return Err("Source unavailable".into()),
+            _ => return Err("Ambiguous source".into()),
+        };
+        Ok(MemberSource {
+            provider,
+            name: name.into(),
+        })
     }
     pub fn node(&self, source: &MemberSource) -> Option<&Proxy> {
         match &source.provider {
             None => self.proxies.get(&source.name),
-            Some(p) => self
-                .providers
-                .get(p)?
-                .proxies
-                .iter()
-                .find(|v| v.name == source.name),
+            Some(p) => {
+                let (_, index) = self
+                    .sources
+                    .get(&source.name)?
+                    .iter()
+                    .find(|(provider, _)| provider == &source.provider)?;
+                self.providers.get(p)?.proxies.get(*index)
+            }
         }
     }
     pub fn structure(&self) -> Value {
@@ -228,7 +243,7 @@ pub async fn snapshot(b: &Backend) -> Snapshot {
 }
 async fn catalog(c: &Client, b: &Backend) -> Result<Catalog, Failure> {
     let (proxies, providers) = tokio::try_join!(proxies(c, b), providers(c, b, true))?;
-    Ok(Catalog { proxies, providers })
+    Ok(Catalog::new(proxies, providers))
 }
 fn path(b: &Backend, segments: &[&str]) -> Result<Url, Failure> {
     if segments
@@ -347,87 +362,107 @@ pub async fn select(b: &Backend, group: &str, member: Option<&str>, close_relate
     let Some(planned) = planned else {
         return format!("{result}; related closure skipped: connection snapshot unavailable");
     };
-    let active = match get(&c, b, "/connections").await.and_then(connections) {
-        Ok(v) => v,
-        Err(e) => return format!("{result}; related closure skipped: {e}"),
-    };
-    let ids: Vec<_> = planned
-        .into_iter()
-        .filter(|id| active.iter().any(|v| &v.id == id))
-        .collect();
-    let results: Vec<_> = stream::iter(ids.into_iter().map(|id| {
-        let b = b.clone();
-        async move { super::close_connection(&b, &id).await }
-    }))
-    .buffer_unordered(5)
-    .collect()
-    .await;
+    let results = super::close_connections(&c, b, &planned).await;
+    let closed = results
+        .iter()
+        .filter(|r| matches!(r, CloseResult::Closed | CloseResult::AlreadyClosed))
+        .count();
     let failed = results
         .iter()
-        .filter(|r| !matches!(r, CloseResult::Closed | CloseResult::AlreadyClosed))
+        .filter(|r| matches!(r, CloseResult::Rejected(_) | CloseResult::StillOpen))
         .count();
-    result.push_str(&format!("; {} related closed", results.len() - failed));
+    let unknown = results.len() - closed - failed;
+    result.push_str(&format!("; {closed} related closed"));
     if failed > 0 {
-        result.push_str(&format!("; {failed} closure failed/unknown (partial)"));
+        result.push_str(&format!("; {failed} closure failed (partial)"));
     }
+    if unknown > 0 {
+        result.push_str(&format!("; {unknown} closure unknown (partial); no retry"));
+    }
+
     result
 }
 pub async fn set_rule(b: &Backend, expected: &[Rule], index: usize, disabled: bool) -> String {
+    set_rules(b, expected, &[index], disabled).await.remove(0).1
+}
+pub async fn set_rules(
+    b: &Backend,
+    expected: &[Rule],
+    indices: &[usize],
+    disabled: bool,
+) -> Vec<(usize, String)> {
+    let all = |message: String| indices.iter().map(|i| (*i, message.clone())).collect();
     let Ok(c) = client(b) else {
-        return "Cannot create backend client".into();
+        return all("Cannot create backend client".into());
     };
     let current = match rules(&c, b).await {
         Ok(v) => v,
-        Err(e) => return format!("Rule not sent: {e}"),
+        Err(e) => return all(format!("Rule not sent: {e}")),
     };
     if !current
         .iter()
         .map(Rule::identity)
         .eq(expected.iter().map(Rule::identity))
     {
-        return "Rule changed; select again".into();
+        return all("Rule changed; select again".into());
     }
-    let Some(r) = current.get(index) else {
-        return "Rule changed; select again".into();
-    };
-    let Some(now) = r.disabled() else {
-        return "Rule enable/disable unsupported".into();
-    };
-    if now == disabled {
-        return "Rule already at target state; no write".into();
+    let mut patch = serde_json::Map::new();
+    let mut results: Vec<_> = indices
+        .iter()
+        .map(|&index| {
+            let message = match current.get(index) {
+                None => "Rule changed; select again",
+                Some(r) => match r.disabled() {
+                    None => "Rule enable/disable unsupported",
+                    Some(now) if now == disabled => "Rule already at target state; no write",
+                    Some(_) => {
+                        patch.insert(index.to_string(), json!(disabled));
+                        ""
+                    }
+                },
+            };
+            (index, message.to_string())
+        })
+        .collect();
+    if patch.is_empty() {
+        return results;
     }
-    let url = match path(b, &["rules", "disable"]) {
-        Ok(v) => v,
-        Err(e) => return e.to_string(),
-    };
-    if let Err(e) = request(
-        &c,
-        Method::PATCH,
-        url,
-        Some(json!({index.to_string():disabled})),
-        15,
-    )
-    .await
-    {
-        return write_error(e);
+    let written = async {
+        let url = path(b, &["rules", "disable"])?;
+        request(&c, Method::PATCH, url, Some(Value::Object(patch)), 15).await
     }
-    match rules(&c, b).await {
-        Ok(rows)
-            if rows
-                .iter()
-                .map(Rule::identity)
-                .eq(expected.iter().map(Rule::identity))
-                && rows.get(index).and_then(Rule::disabled) == Some(disabled) =>
-        {
-            if disabled {
-                "Rule disabled · Runtime only; related closure skipped: no unique association; close connections manually".into()
-            } else {
-                "Rule enabled · Runtime only".into()
-            }
+    .await;
+    let after = if written.is_ok() {
+        Some(rules(&c, b).await)
+    } else {
+        None
+    };
+    for (index, message) in &mut results {
+        if !message.is_empty() {
+            continue;
         }
-        Ok(_) => "Rule acknowledged; target state not confirmed; no related closure".into(),
-        Err(e) => format!("Rule acknowledged; state sync failed: {e}; no related closure"),
+        *message = match (&written, &after) {
+            (Err(e), _) => write_error(e.clone()),
+            (_, Some(Ok(rows)))
+                if rows
+                    .iter()
+                    .map(Rule::identity)
+                    .eq(expected.iter().map(Rule::identity))
+                    && rows.get(*index).and_then(Rule::disabled) == Some(disabled) =>
+            {
+                if disabled {
+                    "Rule disabled · Runtime only; related closure skipped: no unique association; close connections manually".into()
+                } else {
+                    "Rule enabled · Runtime only".into()
+                }
+            }
+            (_, Some(Err(e))) => {
+                format!("Rule acknowledged; state sync failed: {e}; no related closure")
+            }
+            _ => "Rule acknowledged; target state not confirmed; no related closure".into(),
+        };
     }
+    results
 }
 pub async fn provider_action(b: &Backend, name: &str, proxy: bool, health: bool) -> String {
     let Ok(c) = client(b) else {

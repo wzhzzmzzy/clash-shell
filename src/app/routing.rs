@@ -15,6 +15,37 @@ use tokio::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResultKey {
+    Group(String),
+    ProxyProvider(String),
+    RuleProvider(String),
+    Rule(usize, String, String, String),
+}
+impl ResultKey {
+    fn provider(name: String, proxy: bool) -> Self {
+        if proxy {
+            Self::ProxyProvider(name)
+        } else {
+            Self::RuleProvider(name)
+        }
+    }
+    pub(crate) fn rule(rule: &Rule) -> Self {
+        Self::Rule(
+            rule.index,
+            rule.kind.clone(),
+            rule.payload.clone(),
+            rule.proxy.clone(),
+        )
+    }
+}
+
+pub struct RuleSelection {
+    pub column: usize,
+    anchor: usize,
+    items: Vec<ResultKey>,
+}
+
 #[derive(Default)]
 pub struct Routing {
     pub catalog: Catalog,
@@ -31,9 +62,10 @@ pub struct Routing {
     pub rules_column: usize,
     pub rule: usize,
     pub rule_provider: Option<String>,
+    pub selection: Option<RuleSelection>,
     pub proxy_provider: Option<String>,
     pub delays: BTreeMap<MemberSource, Result<u64, String>>,
-    pub results: BTreeMap<String, String>,
+    pub results: BTreeMap<ResultKey, String>,
     pub busy: Option<String>,
     pub testing: BTreeMap<String, u64>,
     refresh: Option<JoinHandle<()>>,
@@ -131,6 +163,7 @@ impl Routing {
             &mut self.rule_providers_source,
             snapshot.rule_providers,
         );
+        self.catalog.reindex();
         let changed = self.catalog.structure() != old;
         let cancelled = !self.testing.is_empty()
             && (changed
@@ -211,7 +244,7 @@ pub enum RoutingJob {
     },
     Acted {
         serial: u64,
-        results: Vec<(String, String)>,
+        results: Vec<(ResultKey, String)>,
         snapshot: Box<Snapshot>,
     },
     Tested {
@@ -226,7 +259,101 @@ pub enum RoutingJob {
     },
 }
 impl Application {
+    fn rule_select_items(&self) -> Vec<ResultKey> {
+        if self.routing.rules_column == 0 {
+            self.provider_names(false)
+                .into_iter()
+                .map(ResultKey::RuleProvider)
+                .collect()
+        } else {
+            self.rule_indices()
+                .iter()
+                .map(|&i| ResultKey::rule(&self.routing.rules[i]))
+                .collect()
+        }
+    }
+    fn rule_cursor(&self) -> Option<ResultKey> {
+        if self.routing.rules_column == 0 {
+            self.routing
+                .rule_provider
+                .clone()
+                .map(ResultKey::RuleProvider)
+        } else {
+            self.routing
+                .rules
+                .get(self.routing.rule)
+                .map(ResultKey::rule)
+        }
+    }
+    pub fn selected_rules(&self) -> &[ResultKey] {
+        let Some(selection) = &self.routing.selection else {
+            return &[];
+        };
+        let Some(cursor) = self.rule_cursor() else {
+            return &[];
+        };
+        let Some(end) = selection.items.iter().position(|key| key == &cursor) else {
+            return &[];
+        };
+        &selection.items[selection.anchor.min(end)..=selection.anchor.max(end)]
+    }
+    pub(super) fn sync_rule_selection(&mut self) {
+        if self.routing.selection.as_ref().is_some_and(|s| {
+            self.focus != 3
+                || self.right_tab != Tab::Rules
+                || self.overlay.is_some()
+                || s.column != self.routing.rules_column
+                || s.items != self.rule_select_items()
+        }) {
+            self.routing.selection = None;
+        }
+    }
+    fn select_rules(&mut self) {
+        if self.routing.selection.take().is_some() {
+            return;
+        }
+        let items = self.rule_select_items();
+        let Some(cursor) = self.rule_cursor() else {
+            return;
+        };
+        if let Some(anchor) = items.iter().position(|key| key == &cursor) {
+            self.routing.selection = Some(RuleSelection {
+                column: self.routing.rules_column,
+                anchor,
+                items,
+            });
+        }
+    }
+    fn disable_selected_rules(&mut self) {
+        if self.routing.rules_source.state != SourceState::Live {
+            self.notice = "Rules unavailable; refresh before changing".into();
+            return;
+        }
+        let indices: Vec<_> = self
+            .selected_rules()
+            .iter()
+            .filter_map(|key| match key {
+                ResultKey::Rule(i, ..) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let expected = self.routing.rules.clone();
+        let Some(b) = self.target.clone() else {
+            return;
+        };
+        self.start_routing_action("Disabling rules".into(), async move {
+            api::set_rules(&b, &expected, &indices, true)
+                .await
+                .into_iter()
+                .map(|(i, result)| (ResultKey::rule(&expected[i]), result))
+                .collect()
+        });
+    }
     pub(super) fn routing_disconnected(&mut self) {
+        self.routing.selection = None;
         let pending = self.routing.busy.is_some();
         self.routing.cancel();
         self.routing.next_refresh = None;
@@ -296,16 +423,37 @@ impl Application {
                 self.notice = if results.len() == 1 {
                     results[0].1.clone()
                 } else {
-                    let completed = results
-                        .iter()
-                        .filter(|(_, r)| {
-                            matches!(
-                                r.as_str(),
-                                "Provider updated" | "Provider health check complete"
-                            )
-                        })
-                        .count();
-                    format!("Providers: {completed}/{} completed; {} failed/skipped; i shows each result",results.len(),results.len()-completed)
+                    let mut counts = [0; 4];
+                    for (_, result) in &results {
+                        let category = if result == "Provider updated"
+                            || result == "Provider health check complete"
+                            || result.starts_with("Rule disabled")
+                            || result.starts_with("Rule enabled")
+                            || result.starts_with("Rule already at target")
+                        {
+                            0
+                        } else if result.starts_with("Outcome unknown")
+                            || result.contains("acknowledged")
+                        {
+                            2
+                        } else if result.starts_with("Action failed")
+                            || result.contains("not sent")
+                            || result.starts_with("Cannot")
+                        {
+                            1
+                        } else {
+                            3
+                        };
+                        counts[category] += 1;
+                    }
+                    let mut summary = format!("Actions: {}/{} completed", counts[0], results.len());
+                    for (count, label) in counts[1..].iter().zip(["failed", "unknown", "skipped"]) {
+                        if *count > 0 {
+                            summary.push_str(&format!("; {count} {label}"));
+                        }
+                    }
+                    summary.push_str("; i shows each result");
+                    summary
                 };
                 let secret = self.target.as_ref().map_or("", |b| b.secret.as_str());
                 self.notice =
@@ -334,7 +482,7 @@ impl Application {
     fn start_routing_action(
         &mut self,
         label: String,
-        action: impl std::future::Future<Output = Vec<(String, String)>> + Send + 'static,
+        action: impl std::future::Future<Output = Vec<(ResultKey, String)>> + Send + 'static,
     ) {
         if self.routing.busy.is_some()
             || self.runtime.writing
@@ -398,7 +546,7 @@ impl Application {
         let close = self.config.routing.close_related;
         self.start_routing_action("Changing proxy".into(), async move {
             let result = api::select(&b, &group, member.as_deref(), close).await;
-            vec![(group, result)]
+            vec![(ResultKey::Group(group), result)]
         });
     }
     fn test_group(&mut self) {
@@ -505,11 +653,12 @@ impl Application {
             return;
         };
         let index = rule.index;
+        let key = ResultKey::rule(rule);
         let expected = self.routing.rules.clone();
         let Some(b) = self.target.clone() else { return };
         self.start_routing_action("Changing rule".into(), async move {
             let result = api::set_rule(&b, &expected, index, !disabled).await;
-            vec![(format!("Rule {index}"), result)]
+            vec![(key, result)]
         });
     }
     pub(super) fn provider_action(&mut self, proxy: bool, health: bool, all: bool) {
@@ -537,7 +686,12 @@ impl Application {
             .filter(|(n, p)| {
                 p.vehicle != "Compatible"
                     && self.filter_matches(n)
-                    && (all || Some(*n) == selected.as_ref())
+                    && (if !proxy && self.routing.selection.is_some() {
+                        self.selected_rules()
+                            .contains(&ResultKey::RuleProvider((*n).clone()))
+                    } else {
+                        all || Some(*n) == selected.as_ref()
+                    })
             })
             .map(|(n, _)| n.clone())
             .collect();
@@ -545,6 +699,7 @@ impl Application {
             return;
         }
         if !all
+            && self.routing.selection.is_none()
             && !health
             && names
                 .first()
@@ -567,7 +722,7 @@ impl Application {
                     let b = b.clone();
                     async move {
                         let result = api::provider_action(&b, &name, proxy, health).await;
-                        (name, result)
+                        (ResultKey::provider(name, proxy), result)
                     }
                 }))
                 .buffer_unordered(5)
@@ -620,11 +775,20 @@ impl Application {
         }
         if self.right_tab == Tab::Rules {
             match key {
-                K::Char('h') | K::Left => self.routing.rules_column = 0,
-                K::Char('l') | K::Right => self.routing.rules_column = 1,
+                K::Char('v') => self.select_rules(),
+                K::Char('h') | K::Left => {
+                    self.routing.rules_column = 0;
+                    self.sync_rule_selection();
+                }
+                K::Char('l') | K::Right => {
+                    self.routing.rules_column = 1;
+                    self.sync_rule_selection();
+                }
                 K::Char(' ') => {
                     if self.routing.rules_column == 0 {
                         self.provider_action(false, false, false)
+                    } else if self.routing.selection.is_some() {
+                        self.disable_selected_rules()
                     } else {
                         self.toggle_rule()
                     }
@@ -762,7 +926,11 @@ impl Application {
             (
                 format!("Proxy Provider · {n}"),
                 json!(p),
-                self.routing.results.get(n).cloned().unwrap_or_default(),
+                self.routing
+                    .results
+                    .get(&ResultKey::ProxyProvider(n.clone()))
+                    .cloned()
+                    .unwrap_or_default(),
             )
         } else if self.right_tab == Tab::Rules {
             if self.routing.rules_column == 0 {
@@ -775,13 +943,17 @@ impl Application {
                 (
                     format!("Rule Provider · {n}"),
                     json!(p),
-                    self.routing.results.get(n).cloned().unwrap_or_default(),
+                    self.routing
+                        .results
+                        .get(&ResultKey::RuleProvider(n.clone()))
+                        .cloned()
+                        .unwrap_or_default(),
                 )
             } else {
                 let Some(r) = self.routing.rules.get(self.routing.rule) else {
                     return;
                 };
-                (format!("Rule {} · Runtime only",r.index),json!(r),"hitCount/missCount are match evaluations, not active connections. No unique connection association.".into())
+                (format!("Rule {} · Runtime only",r.index),json!(r),format!("{}\nhitCount/missCount are match evaluations, not active connections. No unique connection association.", self.routing.results.get(&ResultKey::rule(r)).cloned().unwrap_or_default()))
             }
         } else {
             let Some(g) = self.routing.group() else {
@@ -814,7 +986,15 @@ impl Application {
                         .unwrap_or_else(|e| e),
                 )
             } else {
-                (format!("Group · {}", g.name), json!(g), String::new())
+                (
+                    format!("Group · {}", g.name),
+                    json!(g),
+                    self.routing
+                        .results
+                        .get(&ResultKey::Group(g.name.clone()))
+                        .cloned()
+                        .unwrap_or_default(),
+                )
             }
         };
         let raw = format!(
@@ -868,8 +1048,6 @@ impl Application {
         }
         match key.code {
             K::Esc => self.overlay = None,
-            K::Tab | K::Down | K::Char('j') => f.field = (f.field + 1) % 3,
-            K::BackTab | K::Up | K::Char('k') => f.field = (f.field + 2) % 3,
             K::Enter | K::Char(' ') if f.field < 2 => {
                 f.before = f.fields[f.field].clone();
                 f.cursor = f.fields[f.field].len();
@@ -915,6 +1093,11 @@ impl Application {
         }
     }
     pub(super) fn proxy_providers_key(&mut self, key: K) {
+        let key = match key {
+            K::Tab => K::Down,
+            K::BackTab => K::Up,
+            key => key,
+        };
         let Some(key) = self.routing_g(key) else {
             return;
         };

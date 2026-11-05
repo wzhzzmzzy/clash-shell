@@ -1,5 +1,7 @@
 //! Optional ownership of a separate, local core. External backends never enter this module.
+mod autostart;
 mod daemon;
+mod log;
 mod store;
 
 use crate::config::Backend;
@@ -13,6 +15,24 @@ use std::{
 
 pub use daemon::serve;
 pub use store::{default_root, ManagedStore};
+
+pub async fn run_daemon(root: PathBuf) -> Result<(), String> {
+    let root = ManagedStore::prepare(&root)?;
+    let log_path = root.join("controller.log");
+    let panic_log = log_path.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut log) = log::RollingLog::open(panic_log.clone()) {
+            let _ = log.write(format!("{info}\n").as_bytes());
+        }
+    }));
+    let result = serve(root).await;
+    if let Err(error) = &result {
+        if let Ok(mut log) = log::RollingLog::open(log_path) {
+            let _ = log.write(format!("{error}\n").as_bytes());
+        }
+    }
+    result
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -34,11 +54,18 @@ pub struct Status {
     pub current: Option<String>,
     pub backend: Option<Backend>,
     pub message: String,
+    #[serde(default)]
+    pub autostart: Option<bool>,
+    #[serde(default)]
+    pub autostart_error: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Status,
+    Autostart {
+        enabled: bool,
+    },
     Binary {
         path: String,
     },
@@ -99,7 +126,7 @@ impl Client {
             .json(&command)
             .send()
             .await
-            .map_err(|_| "Managed controller unavailable; reopen Managed to reconnect")?;
+            .map_err(|_| "Managed controller unavailable; reopen Backend to reconnect")?;
         if !response.status().is_success() {
             return Err("Managed controller rejected the request".into());
         }
@@ -131,14 +158,13 @@ impl Client {
         let root = tokio::task::spawn_blocking(move || ManagedStore::prepare(&root))
             .await
             .map_err(|_| "Cannot prepare managed directory")??;
-        let log = store::private_file(&root.join("controller.log"))?;
         let mut command = Process::new(executable);
         command
             .arg("--managed-daemon")
             .arg(&root)
             .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|_| "Cannot open controller log")?)
-            .stderr(log);
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

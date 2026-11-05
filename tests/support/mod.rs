@@ -66,6 +66,8 @@ pub struct Data {
     pub connections_status: AtomicU16,
     pub logs_status: AtomicU16,
     pub close_status: AtomicU16,
+    pub close_responses: Mutex<std::collections::HashMap<String, u16>>,
+    pub fail_connections_after_close: AtomicBool,
     pub stall_close: AtomicBool,
     pub deleted: Mutex<Vec<String>>,
     pub log_levels: Mutex<Vec<String>>,
@@ -132,6 +134,8 @@ impl Fake {
             connections_status: AtomicU16::new(200),
             logs_status: AtomicU16::new(200),
             close_status: AtomicU16::new(204),
+            close_responses: Mutex::new(std::collections::HashMap::new()),
+            fail_connections_after_close: AtomicBool::new(false),
             stall_close: AtomicBool::new(false),
             deleted: Mutex::new(Vec::new()),
             log_levels: Mutex::new(Vec::new()),
@@ -372,7 +376,13 @@ async fn close_connection(
         return e.into_response();
     }
     data.deleted.lock().unwrap().push(id.clone());
-    let code = data.close_status.load(Ordering::SeqCst);
+    let code = data
+        .close_responses
+        .lock()
+        .unwrap()
+        .get(&id)
+        .copied()
+        .unwrap_or_else(|| data.close_status.load(Ordering::SeqCst));
     if code == 204 {
         let snapshot = {
             let mut snapshot = data.snapshot.lock().unwrap();
@@ -385,6 +395,9 @@ async fn close_connection(
     }
     if data.stall_close.load(Ordering::SeqCst) {
         std::future::pending::<()>().await;
+    }
+    if data.fail_connections_after_close.load(Ordering::SeqCst) {
+        data.connections_status.store(503, Ordering::SeqCst);
     }
     (StatusCode::from_u16(code).unwrap(), "untrusted server body").into_response()
 }

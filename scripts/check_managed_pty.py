@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix="clash-shell-managed-pty-") as work:
         terminal.send("jjjj\rLocal\t" + str(source) + "\r")
         terminal.until(lambda: len(state()["profiles"]) == 1)
         terminal.receive(0.2)
-        terminal.send("jj\r")
+        terminal.send("jjj\r")
         terminal.until(lambda: status()["backend"] is not None and mode() == "rule")
         terminal.receive(0.5)
         terminal.send(",")  # Core settings

@@ -21,7 +21,7 @@ impl Drop for ManagedView {
     }
 }
 #[derive(Default)]
-pub struct ManagedForm {
+pub struct BackendForm {
     pub index: usize,
     pub edit: Option<ManagedEdit>,
     pub confirm: Option<Command>,
@@ -35,16 +35,28 @@ pub struct ManagedEdit {
 }
 pub(super) type ManagedResult = Result<(Client, Reply, Option<Config>), String>;
 impl Application {
-    pub fn managed_rows(&self) -> Vec<String> {
+    pub fn backend_rows(&self) -> Vec<String> {
+        if !self.managed.active {
+            let mut rows = vec![
+                "Mode                  External · ↵ use Managed".into(),
+                "Add connection".into(),
+            ];
+            rows.extend(self.config.profiles.iter().map(|p| {
+                format!(
+                    "{} {}  {}",
+                    if self.active_profile.as_ref().is_some_and(|a| a.id == p.id) {
+                        "✓"
+                    } else {
+                        " "
+                    },
+                    p.label,
+                    p.backend.address()
+                )
+            }));
+            return rows;
+        }
         let mut rows = vec![
-            format!(
-                "Mode                  {}",
-                if self.managed.active {
-                    "Managed · ↵ return to External"
-                } else {
-                    "External · ↵ enable Managed"
-                }
-            ),
+            "Mode                  Managed · ↵ return to External".into(),
             format!(
                 "Core executable       {}",
                 self.managed
@@ -56,6 +68,14 @@ impl Application {
             "Stop managed core".into(),
             "Import configuration file".into(),
             "Subscribe configuration URL".into(),
+            format!(
+                "Start at login        {}",
+                self.managed
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.autostart)
+                    .map_or("Unavailable", |on| if on { "On" } else { "Off" })
+            ),
         ];
         if let Some(status) = &self.managed.status {
             rows.extend(status.profiles.iter().map(|p| {
@@ -77,11 +97,25 @@ impl Application {
         }
         rows
     }
-    pub(super) fn open_managed(&mut self) {
+    pub(super) fn open_backend(&mut self) {
+        self.cancel_candidate();
+        if !self.managed.active {
+            match self.store.load() {
+                Ok(config) => {
+                    self.config = config;
+                    self.config_error = None;
+                    self.sync_log_level();
+                }
+                Err(error) => {
+                    self.notice = error.clone();
+                    self.config_error = Some(error);
+                }
+            }
+        }
         if self.managed.root.as_os_str().is_empty() {
             self.managed.root = managed::default_root().unwrap_or_default();
         }
-        self.overlay = Some(Overlay::Managed(ManagedForm::default()));
+        self.overlay = Some(Overlay::Backend(BackendForm::default()));
         if self.managed.active && !self.managed.busy {
             if self.managed.client.is_some() {
                 self.managed_command(Command::Status, false);
@@ -211,13 +245,7 @@ impl Application {
                         self.managed.target = true;
                         self.target_label = "Managed".into();
                     } else {
-                        self.session_task = None;
-                        self.session += 1;
-                        self.connected = false;
-                        self.target = None;
-                        self.core = None;
-                        self.cancel_runtime();
-                        self.managed.target = false;
+                        self.unbind();
                     }
                 }
             }
@@ -248,18 +276,13 @@ impl Application {
         if let Some(profile) = self.config.last().cloned() {
             self.bind(profile.backend.clone(), Some(profile), None);
         } else {
-            self.session_task = None;
-            self.session += 1;
-            self.connected = false;
-            self.target = None;
-            self.core = None;
-            self.cancel_runtime();
+            self.unbind();
         }
         self.managed.message =
             "External mode · a running managed core continues until explicitly stopped".into();
     }
-    pub(super) fn managed_key(&mut self, key: KeyEvent) {
-        let Some(Overlay::Managed(form)) = &mut self.overlay else {
+    pub(super) fn backend_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Backend(form)) = &mut self.overlay else {
             return;
         };
         if let Some(edit) = &mut form.edit {
@@ -318,11 +341,38 @@ impl Application {
             return;
         }
         let index = form.index;
+        if !self.managed.active {
+            let profile = index
+                .checked_sub(2)
+                .and_then(|i| self.config.profiles.get(i))
+                .cloned();
+            match key.code {
+                K::Char('n') => {
+                    self.overlay = Some(Overlay::Form(Form::new(None, Backend::default(), false)))
+                }
+                K::Char('e') => {
+                    if let Some(p) = profile {
+                        self.overlay =
+                            Some(Overlay::Form(Form::new(Some(p.clone()), p.backend, false)));
+                    }
+                }
+                K::Enter | K::Char(' ') => match index {
+                    0 => self.enable_managed(self.managed.root.clone(), None),
+                    1 => {
+                        self.overlay =
+                            Some(Overlay::Form(Form::new(None, Backend::default(), false)))
+                    }
+                    _ => self.select_profile(index - 2),
+                },
+                _ => {}
+            }
+            return;
+        }
         let profile = self
             .managed
             .status
             .as_ref()
-            .and_then(|s| index.checked_sub(6).and_then(|i| s.profiles.get(i)))
+            .and_then(|s| index.checked_sub(7).and_then(|i| s.profiles.get(i)))
             .cloned();
         match key.code {
             K::Char('u') => {
@@ -338,17 +388,7 @@ impl Application {
             }
             K::Char('r') => self.managed_command(Command::Status, true),
             K::Enter | K::Char(' ') => match index {
-                0 => {
-                    if self.managed.active {
-                        self.external_mode();
-                    } else {
-                        self.enable_managed(self.managed.root.clone(), None);
-                    }
-                }
-                _ if !self.managed.active => {
-                    self.managed.message =
-                        "Choose Managed mode first; external cores are not affected".into()
-                }
+                0 => self.external_mode(),
                 1 | 4 | 5 => {
                     let value = if index == 1 {
                         self.managed
@@ -371,6 +411,14 @@ impl Application {
                 3 => {
                     form.confirm = Some(Command::Stop);
                     form.yes = false;
+                }
+                6 => {
+                    if let Some(on) = self.managed.status.as_ref().and_then(|s| s.autostart) {
+                        self.managed_command(Command::Autostart { enabled: !on }, false);
+                    } else {
+                        self.managed.message = self.managed.status.as_ref().and_then(|s| s.autostart_error.clone())
+                            .unwrap_or_else(|| "Restart the managed controller after upgrading to configure login startup".into());
+                    }
                 }
                 _ => {
                     if let Some(p) = profile {

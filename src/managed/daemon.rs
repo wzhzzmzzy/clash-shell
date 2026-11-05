@@ -23,6 +23,7 @@ struct Manager {
     store: ManagedStore,
     state: State,
     child: Option<Child>,
+    log: Option<super::log::Capture>,
     message: String,
 }
 impl Manager {
@@ -43,18 +44,27 @@ impl Manager {
             self.child = None;
             self.message = "Managed core stopped unexpectedly; Start to retry".into();
         }
+        let startup = super::autostart::status(&self.store.root);
         Status {
             binary: self.state.binary.clone(),
             profiles: self.state.profiles.iter().map(Profile::info).collect(),
             current: self.state.current.clone(),
             backend: self.child.as_ref().map(|_| self.backend()),
-            message: self.message.clone(),
+            autostart: startup.as_ref().ok().copied(),
+            autostart_error: startup.err(),
+            message: match self.log.as_ref().and_then(super::log::Capture::error) {
+                Some(error) => format!("{}; core log unavailable: {error}", self.message),
+                None => self.message.clone(),
+            },
         }
     }
     async fn stop_child(&mut self) -> Result<(), String> {
         if let Some(mut child) = self.child.take() {
             child.kill().await.map_err(|_| "Cannot stop owned core")?;
             let _ = child.wait().await;
+        }
+        if let Some(log) = self.log.take() {
+            log.finish().await;
         }
         Ok(())
     }
@@ -79,7 +89,7 @@ impl Manager {
             Ok(Ok(_)) => {
                 Err("Mihomo rejected this configuration; previous configuration preserved".into())
             }
-            Ok(Err(_)) => Err("Cannot run Mihomo; set its executable path in Managed".into()),
+            Ok(Err(_)) => Err("Cannot run Mihomo; set its executable path in Backend".into()),
             Err(_) => Err("Mihomo validation timed out; previous configuration preserved".into()),
         }
     }
@@ -98,14 +108,18 @@ impl Manager {
                 })?;
             }
         }
-        let log = store::private_file(&self.store.root.join("core.log"))?;
-        let child = core_command(&self.store, state)
+        if let Some(log) = self.log.take() {
+            log.finish().await;
+        }
+        let log = super::log::RollingLog::open(self.store.root.join("core.log"))?;
+        let mut child = core_command(&self.store, state)
             .arg("-f")
             .arg(self.store.active())
-            .stdout(log.try_clone().map_err(|_| "Cannot open core log")?)
-            .stderr(log)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "Cannot start managed Mihomo executable")?;
+        self.log = Some(super::log::Capture::start(&mut child, log));
         self.child = Some(child);
         let backend = Backend {
             port: state.api_port,
@@ -129,7 +143,7 @@ impl Manager {
         self.stop_child().await?;
         Err("Managed Mihomo did not become ready; no external core was changed".into())
     }
-    async fn commit(&mut self, mut next: State, apply: bool) -> Result<(), String> {
+    async fn commit(&mut self, mut next: State) -> Result<(), String> {
         if next.api_port == 0 {
             next.api_port = free_port()?;
         }
@@ -144,7 +158,7 @@ impl Manager {
             store::atomic(&self.store.active(), yaml.as_bytes())?;
         }
         let result = async {
-            if apply && next.desired_running {
+            if next.desired_running {
                 if was_running {
                     reload(&self.backend(), &self.store.active()).await?;
                 } else {
@@ -163,7 +177,7 @@ impl Manager {
                     true
                 }
             };
-            let recovered = if was_running && apply {
+            let recovered = if was_running && next.desired_running {
                 restored && reload(&self.backend(), &self.store.active()).await.is_ok()
             } else {
                 if !was_running {
@@ -181,13 +195,34 @@ impl Manager {
             ));
         }
         self.state = next;
-        self.store.cleanup_sources(&self.state);
+        Ok(())
+    }
+    fn save_state(&mut self, next: State) -> Result<(), String> {
+        self.store.save(&next)?;
+        self.state = next;
         Ok(())
     }
     async fn command(&mut self, command: Command) -> Result<(), String> {
         self.status();
+        let result = self.execute(command).await;
+        self.store.cleanup_sources(&self.state);
+        result
+    }
+    async fn execute(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Status => return Ok(()),
+            Command::Autostart { enabled } => {
+                if enabled && self.child.is_none() {
+                    return Err("Start the managed core before enabling login startup".into());
+                }
+                super::autostart::set(&self.store.root, enabled)?;
+                self.message = if enabled {
+                    "Login startup enabled · quitting this TUI keeps the core running"
+                } else {
+                    "Login startup disabled · the current core keeps running"
+                }
+                .into();
+            }
             Command::Binary { path } => {
                 if path.trim() == self.state.binary {
                     return Ok(());
@@ -200,8 +235,7 @@ impl Manager {
                 }
                 let mut next = self.state.clone();
                 next.binary = path.trim().into();
-                self.store.save(&next)?;
-                self.state = next;
+                self.save_state(next)?;
                 self.message = "Executable saved; Start uses this binary".into();
             }
             Command::Import { name, source } => {
@@ -223,8 +257,7 @@ impl Manager {
                 let mut check = next.clone();
                 check.current = Some(profile.id);
                 self.validate(&check).await?;
-                self.store.save(&next)?;
-                self.state = next;
+                self.save_state(next)?;
                 self.message = "Configuration imported; select it to activate".into();
             }
             Command::Refresh { id } => {
@@ -240,11 +273,14 @@ impl Manager {
                 let p = next.profiles.iter_mut().find(|p| p.id == id).unwrap();
                 p.file = file;
                 p.updated = store::timestamp();
-                let mut check = next.clone();
-                check.current = Some(id.clone());
-                self.validate(&check).await?;
-                let active = next.current.as_ref() == Some(&id);
-                self.commit(next, active).await?;
+                if next.current.as_ref() == Some(&id) {
+                    self.commit(next).await?;
+                } else {
+                    let mut check = next.clone();
+                    check.current = Some(id);
+                    self.validate(&check).await?;
+                    self.save_state(next)?;
+                }
                 self.message = "Configuration updated; saved settings retained".into();
             }
             Command::Activate { id } => {
@@ -254,7 +290,7 @@ impl Manager {
                 let mut next = self.state.clone();
                 next.current = Some(id);
                 next.desired_running = true;
-                self.commit(next, true).await?;
+                self.commit(next).await?;
                 self.message = "Configuration active and saved for the next startup".into();
             }
             Command::Remove { id } => {
@@ -265,24 +301,21 @@ impl Manager {
                 }
                 let mut next = self.state.clone();
                 next.profiles.retain(|p| p.id != id);
-                self.store.save(&next)?;
-                self.state = next;
-                self.store.cleanup_sources(&self.state);
+                self.save_state(next)?;
                 self.message = "Configuration removed".into();
             }
             Command::Start => {
                 if self.child.is_none() {
                     let mut next = self.state.clone();
                     next.desired_running = true;
-                    self.commit(next, true).await?;
+                    self.commit(next).await?;
                 }
                 self.message = "Managed core running; quitting the TUI leaves it running".into();
             }
             Command::Stop => {
                 let mut next = self.state.clone();
                 next.desired_running = false;
-                self.store.save(&next)?;
-                self.state = next;
+                self.save_state(next)?;
                 self.stop_child().await?;
                 self.message = "Managed core stopped; external cores were not changed".into();
             }
@@ -293,11 +326,11 @@ impl Manager {
                 self.stop_child().await?;
                 let mut next = self.state.clone();
                 next.desired_running = true;
-                self.commit(next, true).await?;
+                self.commit(next).await?;
                 self.message = "Managed core restarted from saved configuration".into();
             }
             Command::Reload => {
-                self.commit(self.state.clone(), true).await?;
+                self.commit(self.state.clone()).await?;
                 self.message = "Saved managed configuration reloaded".into();
             }
             Command::Setting {
@@ -336,7 +369,7 @@ impl Manager {
                 } else {
                     next.overrides[parts[0]] = value.clone();
                 }
-                self.commit(next, true).await?;
+                self.commit(next).await?;
                 let actual = core_get(&self.backend(), "/configs").await?;
                 if !field.same(actual.pointer(&path), &value) {
                     return Err(
@@ -444,6 +477,7 @@ pub async fn serve(root: PathBuf) -> Result<(), String> {
         store,
         state,
         child: None,
+        log: None,
         message: "Choose an executable, then import a configuration".into(),
     };
     if manager.state.desired_running {
@@ -492,4 +526,124 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn manager() -> (tempfile::TempDir, Manager, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ManagedStore::prepare(&dir.path().join("managed")).unwrap();
+        let (store, mut state) = ManagedStore::open(root.clone()).unwrap();
+        let binary = root.join("validator");
+        fs::write(&binary, "#!/bin/sh\n[ \"$3\" = '-t' ] || exit 1\nprintf 'check\\n' >> \"$(dirname \"$0\")/validations\"\ncase \"$(cat \"$5\")\" in *reject_me*) exit 1 ;; esac\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        state.binary = binary.to_string_lossy().into();
+        state.api_port = free_port().unwrap();
+        let source = dir.path().join("source.yaml");
+        fs::write(&source, "mode: rule\nrules: ['MATCH,DIRECT']\n").unwrap();
+        (
+            dir,
+            Manager {
+                store,
+                state,
+                child: None,
+                log: None,
+                message: String::new(),
+            },
+            source,
+        )
+    }
+    async fn import(m: &mut Manager, source: &std::path::Path, name: &str) -> String {
+        m.command(Command::Import {
+            name: name.into(),
+            source: super::super::Source::File(source.to_owned()),
+        })
+        .await
+        .unwrap();
+        m.state.profiles.last().unwrap().id.clone()
+    }
+    fn checks(m: &Manager) -> usize {
+        fs::read_to_string(m.store.root.join("validations"))
+            .unwrap()
+            .lines()
+            .count()
+    }
+    #[tokio::test]
+    async fn refresh_validates_once_and_inactive_profile_never_rewrites_active_yaml() {
+        let (_dir, mut m, source) = manager();
+        let first = import(&mut m, &source, "active").await;
+        let second = import(&mut m, &source, "inactive").await;
+        m.state.current = Some(first.clone());
+        m.commit(m.state.clone()).await.unwrap();
+        let before = checks(&m);
+        fs::write(&source, "mode: global\nrules: ['MATCH,DIRECT']\n").unwrap();
+        m.command(Command::Refresh { id: first }).await.unwrap();
+        assert_eq!(checks(&m) - before, 1);
+        let active = fs::read(m.store.active()).unwrap();
+        // Make the active source unreadable; an inactive refresh must not consult it.
+        fs::remove_file(
+            m.store
+                .root
+                .join("profiles")
+                .join(&m.state.profiles[0].file),
+        )
+        .unwrap();
+        fs::write(&source, "mode: direct\nrules: ['MATCH,DIRECT']\n").unwrap();
+        let before = checks(&m);
+        m.command(Command::Refresh { id: second }).await.unwrap();
+        assert_eq!(checks(&m) - before, 1);
+        assert_eq!(fs::read(m.store.active()).unwrap(), active);
+    }
+    #[tokio::test]
+    async fn refresh_failures_keep_previous_profile_and_restore_active_configuration() {
+        let (_dir, mut m, source) = manager();
+        let id = import(&mut m, &source, "active").await;
+        m.state.current = Some(id.clone());
+        m.commit(m.state.clone()).await.unwrap();
+        let active = fs::read(m.store.active()).unwrap();
+        let original = m.state.profiles[0].file.clone();
+        for content in ["a: [", "mode: rule\nreject_me: true\n"] {
+            fs::write(&source, content).unwrap();
+            assert!(m
+                .command(Command::Refresh { id: id.clone() })
+                .await
+                .is_err());
+            assert_eq!(m.state.profiles[0].file, original);
+            assert_eq!(fs::read(m.store.active()).unwrap(), active);
+            assert_eq!(
+                fs::read_dir(m.store.root.join("profiles")).unwrap().count(),
+                1
+            );
+        }
+        fs::remove_file(&source).unwrap();
+        assert!(m
+            .command(Command::Refresh { id: id.clone() })
+            .await
+            .is_err());
+        assert_eq!(m.state.profiles[0].file, original);
+        fs::write(&source, "mode: global\nrules: ['MATCH,DIRECT']\n").unwrap();
+        let state_path = m.store.root.join("state.json");
+        let saved = fs::read(&state_path).unwrap();
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        let error = m
+            .command(Command::Refresh { id: id.clone() })
+            .await
+            .unwrap_err();
+        assert!(error.contains("previous configuration restored"), "{error}");
+        assert_eq!(m.state.profiles[0].file, original);
+        assert_eq!(fs::read(m.store.active()).unwrap(), active);
+        fs::remove_dir(&state_path).unwrap();
+        fs::write(&state_path, saved).unwrap();
+        // Validation succeeds, but this disposable executable refuses to start a core.
+        m.state.desired_running = true;
+        let error = m.command(Command::Refresh { id }).await.unwrap_err();
+        assert!(error.contains("previous configuration restored"), "{error}");
+        assert_eq!(m.state.profiles[0].file, original);
+        assert_eq!(fs::read(m.store.active()).unwrap(), active);
+        assert!(m.child.is_none());
+    }
 }

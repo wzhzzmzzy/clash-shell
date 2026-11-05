@@ -116,7 +116,7 @@ sys.exit(code if restored else 88)
             assert child.poll() is None, "closing filtered Settings exited"
             send(b"\x1b")  # The retained Filter is cleared after the overlay closes.
             assert child.poll() is None, "Settings consumed the Filter before closing"
-        send(b",hh")
+        send(b",h")
         assert b"Catppuccin" in output and b"Monokai" in output, "palette choices missing"
         send(b"j\r")
         receive(0.3)

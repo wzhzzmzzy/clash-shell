@@ -105,12 +105,7 @@ impl Application {
                 .get(index)
                 .map(|l| l.as_str().into())
                 .unwrap_or_default(),
-            5 => self
-                .config
-                .profiles
-                .get(index)
-                .map(|p| format!("{} {}", p.label, p.backend.address()))
-                .unwrap_or_default(),
+            5 => self.backend_rows().get(index).cloned().unwrap_or_default(),
             6 => ACTIONS
                 .get(index)
                 .map(|a| a.label.into())
@@ -119,7 +114,6 @@ impl Application {
                 .get(index)
                 .map(|s| s.label().into())
                 .unwrap_or_default(),
-            8 => self.managed_rows().get(index).cloned().unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -129,10 +123,9 @@ impl Application {
             1 => TUN.len(),
             2 => 3,
             3 => 5,
-            5 => self.config.profiles.len(),
+            5 => self.backend_rows().len(),
             6 => ACTIONS.len(),
             7 => crate::config::ColorScheme::ALL.len(),
-            8 => self.managed_rows().len(),
             _ => 0,
         };
         (0..count)
@@ -140,6 +133,7 @@ impl Application {
             .collect()
     }
     pub(super) fn query_sync(&mut self) {
+        self.sync_rule_selection();
         let ids: Vec<_> = self
             .connection_rows()
             .iter()
@@ -198,8 +192,7 @@ impl Application {
                 Some(Overlay::RoutingSettings(f)) => Some(&mut f.field),
                 Some(Overlay::LogSettings(f)) => Some(&mut f.index),
                 Some(Overlay::Palette(f)) => Some(&mut f.index),
-                Some(Overlay::Profiles(i)) => Some(i),
-                Some(Overlay::Managed(f)) => Some(&mut f.index),
+                Some(Overlay::Backend(f)) => Some(&mut f.index),
                 _ => None,
             };
             if let Some(selected) = selected {
@@ -215,8 +208,7 @@ impl Application {
             Some(Overlay::RoutingSettings(f)) => f.field = index,
             Some(Overlay::LogSettings(f)) => f.index = index,
             Some(Overlay::Palette(f)) => f.index = index,
-            Some(Overlay::Profiles(i)) => *i = index,
-            Some(Overlay::Managed(f)) => f.index = index,
+            Some(Overlay::Backend(f)) => f.index = index,
             _ => {}
         }
     }
@@ -277,6 +269,7 @@ impl Application {
         };
         match key.code {
             K::Char('/') => {
+                self.routing.selection = None;
                 self.query.editing = true;
                 self.query.cursor = self.query.filter.len();
             }
@@ -286,12 +279,7 @@ impl Application {
             }
             _ => {
                 if let Scope::Settings(tab) = scope {
-                    if tab != 4
-                        && (!self.query.filter.is_empty()
-                            || tab == 8
-                            || matches!(key.code, K::PageDown | K::PageUp))
-                        && !self.settings_busy()
-                    {
+                    if tab != 4 && !self.settings_busy() {
                         let indices = self.setting_indices(tab);
                         if indices.is_empty() && matches!(key.code, K::Enter | K::Char(' ' | 'e')) {
                             return true;
@@ -301,20 +289,20 @@ impl Application {
                             Some(Overlay::RoutingSettings(f)) => Some(&mut f.field),
                             Some(Overlay::LogSettings(f)) => Some(&mut f.index),
                             Some(Overlay::Palette(f)) => Some(&mut f.index),
-                            Some(Overlay::Profiles(i)) => Some(i),
-                            Some(Overlay::Managed(f)) => Some(&mut f.index),
+                            Some(Overlay::Backend(f)) => Some(&mut f.index),
                             _ => None,
                         };
                         if let Some(selected) = selected {
                             let position = indices.iter().position(|i| i == selected).unwrap_or(0);
                             let next = match key.code {
                                 K::Down | K::Char('j') | K::Tab => {
-                                    Some((position + 1) % indices.len().max(1))
+                                    Some((position + 1).min(indices.len().saturating_sub(1)))
                                 }
-                                K::Up | K::Char('k') | K::BackTab => Some(
-                                    (position + indices.len().saturating_sub(1))
-                                        % indices.len().max(1),
-                                ),
+                                K::Up | K::Char('k') | K::BackTab => {
+                                    Some(position.saturating_sub(1))
+                                }
+                                K::Home => Some(0),
+                                K::End | K::Char('G') => Some(indices.len().saturating_sub(1)),
                                 K::PageDown => {
                                     Some((position + 10).min(indices.len().saturating_sub(1)))
                                 }

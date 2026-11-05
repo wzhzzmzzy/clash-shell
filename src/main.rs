@@ -9,7 +9,7 @@ use clash_shell::{
 async fn main() -> std::io::Result<()> {
     let options = Options::parse();
     if let Some(root) = options.managed_daemon.clone() {
-        return clash_shell::managed::serve(root)
+        return clash_shell::managed::run_daemon(root)
             .await
             .map_err(std::io::Error::other);
     }

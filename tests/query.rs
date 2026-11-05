@@ -238,7 +238,7 @@ async fn query_editing_is_text_and_settings_share_filter() {
     press(&mut a, K::Right);
     assert_eq!(a.query.filter, "HK");
     press(&mut a, K::Enter);
-    assert!(matches!(a.overlay, Some(Overlay::Profiles(_)))); // No invisible profile action.
+    assert!(matches!(a.overlay, Some(Overlay::Backend(_)))); // No invisible profile action.
     press(&mut a, K::Esc);
     assert!(a.overlay.is_none());
     assert_eq!(a.query.filter, "HK");
