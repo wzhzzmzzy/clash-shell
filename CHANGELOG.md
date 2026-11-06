@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3 — 2026-11-06
+
+### Fixed
+
+- Large Proxy Provider catalogs no longer block latency tests with “Proxy sources unavailable”. HTTP response bodies now allow up to 16 MiB instead of 1 MiB, while keeping streamed size checks and the 1 MiB WebSocket limit.
+- Added regression coverage for loading and testing large catalogs, and for rejecting oversized chunked responses.
+
 ## 0.3.2 — 2026-11-06
 
 ### Changed

@@ -198,6 +198,85 @@ async fn testing_uses_encoded_source_routes_and_keeps_partial_results_without_wr
     assert!(fake.data.deleted.lock().unwrap().is_empty());
 }
 #[tokio::test]
+async fn large_provider_catalog_loads_and_tests_members() {
+    let (fake, dir, a) = setup().await;
+    drop(a);
+    {
+        let mut r = fake.data.routing.lock().unwrap();
+        let history = vec![json!({"time":"2026-11-06T12:00:00+08:00","delay":37}); 10];
+        let nodes: Vec<_> = (0..2400)
+            .map(|i| json!({"name":format!("cached-{i}"),"type":"Direct","history":history}))
+            .collect();
+        r.proxy_providers["default"]["proxies"] = json!(nodes);
+        let bytes = serde_json::to_vec(&json!({"providers":r.proxy_providers}))
+            .unwrap()
+            .len();
+        assert!(bytes > 1024 * 1024 && bytes < 2 * 1024 * 1024);
+    }
+    let mut a = app(&dir.path().join("client.json"), &fake.backend);
+    until(&mut a, |a| {
+        a.connected && a.routing.proxies.state == SourceState::Live
+    })
+    .await;
+    a.routing.choose_group("test / 中文".into());
+    press(&mut a, K::Char('e'));
+    assert!(
+        !a.routing.testing.is_empty(),
+        "{}; proxies={:?}; providers={:?}",
+        a.notice,
+        a.routing.proxies.state,
+        a.routing.proxy_providers.state
+    );
+    until(&mut a, |a| a.routing.testing.is_empty()).await;
+    assert_eq!(a.routing.proxy_providers.state, SourceState::Live);
+    assert_eq!(
+        a.routing.delays.get(&MemberSource {
+            provider: Some("subscription / 中文".into()),
+            name: "sub / 中文".into(),
+        }),
+        Some(&Ok(37))
+    );
+    let r = fake.data.routing.lock().unwrap();
+    assert_eq!(r.delays.len(), 3);
+    assert!(r.writes.is_empty());
+}
+
+#[tokio::test]
+async fn oversized_chunked_provider_response_is_rejected() {
+    use axum::{
+        body::{Body, Bytes},
+        response::Response,
+        routing::get,
+        Router,
+    };
+    use std::convert::Infallible;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = Router::new().route(
+        "/providers/proxies",
+        get(|| async {
+            // Valid JSON, streamed without Content-Length; removing the cap would accept it.
+            let chunks = std::iter::once(Bytes::from_static(b"{\"providers\":{},\"padding\":\""))
+                .chain(std::iter::repeat_n(Bytes::from(vec![b'x'; 64 * 1024]), 256))
+                .chain(std::iter::once(Bytes::from_static(b"\"}")))
+                .map(Ok::<_, Infallible>);
+            Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = api::snapshot(&clash_shell::config::Backend {
+        port,
+        ..Default::default()
+    })
+    .await;
+    server.abort();
+    assert_eq!(
+        result.proxy_providers.unwrap_err(),
+        clash_shell::backend::Failure::InvalidData
+    );
+}
+
+#[tokio::test]
 async fn providers_handle_inline_bulk_partial_failure_and_details() {
     let (fake, _dir, mut a) = setup().await;
     support::settings_tab(&mut a, 4);

@@ -16,7 +16,9 @@ use tokio_tungstenite::{
     tungstenite::{self, client::IntoClientRequest, protocol::WebSocketConfig, Message},
 };
 
-const MAX_RESPONSE: usize = 1024 * 1024;
+// Provider catalogs include repeated nodes and delay histories across groups.
+const MAX_HTTP_RESPONSE: usize = 16 * 1024 * 1024;
+const MAX_WS_MESSAGE: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -241,7 +243,7 @@ async fn body(mut response: reqwest::Response) -> Result<Vec<u8>, Failure> {
     }
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(http_failure)? {
-        if data.len().saturating_add(chunk.len()) > MAX_RESPONSE {
+        if data.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE {
             return Err(Failure::InvalidData);
         }
         data.extend_from_slice(&chunk);
@@ -559,8 +561,8 @@ async fn consume_stream(
         request.headers_mut().insert(header::AUTHORIZATION, secret);
     }
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_RESPONSE))
-        .max_frame_size(Some(MAX_RESPONSE));
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE));
     let (mut ws, _) = time::timeout(
         CONNECT_TIMEOUT,
         connect_async_with_config(request, Some(config), false),

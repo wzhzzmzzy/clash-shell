@@ -9,6 +9,11 @@ on:
         description: Existing version tag to publish (for example v0.1.0)
         required: true
         type: string
+      run_tests:
+        description: Run tests before packaging (disable only when this source has already been validated)
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -67,7 +72,8 @@ jobs:
           package = next(p for p in metadata['packages'] if p['name'] == 'clash-shell')
           assert tag == 'v' + package['version'], 'Tag must match Cargo.toml version'
           PY
-      - run: cargo test --locked --target "$TARGET"
+      - if: github.event_name != 'workflow_dispatch' || inputs.run_tests
+        run: cargo test --locked --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Package standalone executable
         run: python3 scripts/package_release.py "$TARGET" "$RELEASE_TAG"

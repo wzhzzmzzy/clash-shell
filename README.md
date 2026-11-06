@@ -138,6 +138,7 @@ Actions offers reload, FakeIP flush, GEO/web-dashboard updates, core upgrade (Au
 
 - HTTP and WebSocket connections go directly to the configured controller, ignoring proxy environment variables. HTTP redirects are rejected; HTTPS/WSS verify certificates and hostnames using native certificate roots.
 - HTTP has a two-second connection limit, a ten-second complete-read limit and a fifteen-second normal-write limit. Provider updates/health checks have 120-second limits; single-node tests use the submitted core timeout plus two seconds. All limits cover response bodies as well as headers. WebSocket handshakes have a two-second limit. Traffic, memory and connections reconnect after five seconds without data; logs can remain quiet and use base health checks plus socket errors. Retry delay starts at one second, grows by 1.5 and caps at 30 seconds.
+- HTTP response bodies are limited to 16 MiB, including chunked responses, to accommodate large Provider catalogs with repeated nodes and delay histories. WebSocket messages and frames remain limited to 1 MiB.
 - The base connection is checked every five seconds. The four streams and four routing resources have independent availability states; routing snapshots refresh every five seconds outside a mutation; one failing stream does not erase the others. Disconnections preserve the last values as stale. Target/session and log-subscription generations prevent late data from an older connection or filter from appearing in the current view.
 - Local configuration is versioned JSON under the platform user configuration directory. Secrets are stored in that file in plaintext; Unix files are restricted to mode `0600`. Windows uses the user directory's access control and still needs native verification.
 - Saves use a separate file lock, reread the latest file and atomically replace it. Unrelated fields merge; conflicting changes, deleted records, invalid data or lock timeouts preserve the original file. If a concurrent edit changes credentials or address after probing, Connect rejects the save and keeps the draft. Reopen the profile list to reload before retrying.
@@ -188,8 +189,8 @@ CI runs formatting, Clippy and the test suite on Linux, macOS and Windows for `m
 To release, update the package version in `Cargo.toml` and `Cargo.lock`, commit and push `main`, then create and push a matching tag:
 
 ```sh
-git tag v0.3.2
-git push origin v0.3.2
+git tag v0.3.3
+git push origin v0.3.3
 ```
 
 The Release workflow also accepts an existing tag through **Run workflow**. If all builds succeeded but publishing failed, run **Publish built release** with that tag and the Release run ID to reuse the same verified artifacts without rebuilding. Tags containing a prerelease suffix produce prereleases. Publishing uses the workflow's built-in `GITHUB_TOKEN`; no personal token needs to be saved as a repository secret.
