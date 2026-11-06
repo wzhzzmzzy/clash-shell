@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — 2026-11-06
+
+### Changed
+
+- Space now selects the highlighted Proxy member directly, including nested groups, while keeping the current group expanded and the member highlighted.
+- Removed subgroup drill-down. Press Esc to return to the group cards, then expand a group there to edit its own members. The existing `s` subgroup-selection shortcut remains available; Enter still does not change proxy selection.
+- Updated the Proxy shortcut hint to `␣ select` and aligned Help and README with the new behavior.
+
+Existing selection verification, duplicate-write protection and related-connection handling remain in place.
+
 ## 0.3.1 — 2026-11-05
 
 ### Added

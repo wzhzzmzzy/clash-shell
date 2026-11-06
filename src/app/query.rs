@@ -154,19 +154,17 @@ impl Application {
             self.logs.selected = ids.first().copied();
         }
         let groups: Vec<_> = self.proxy_groups().iter().map(|g| g.name.clone()).collect();
-        let root = self
+        if !self
             .routing
-            .stack
-            .first()
-            .map(|(g, _)| g)
-            .or(self.routing.group.as_ref());
-        if !root.is_some_and(|g| groups.contains(g)) {
+            .group
+            .as_ref()
+            .is_some_and(|g| groups.contains(g))
+        {
             if let Some(first) = groups.first() {
                 self.routing.choose_group(first.clone());
             } else {
                 self.routing.group = None;
                 self.routing.member = None;
-                self.routing.stack.clear();
             }
             self.routing.expanded = false;
         }

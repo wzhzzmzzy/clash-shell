@@ -479,7 +479,7 @@ fn panel_shortcuts(theme: Theme, a: &Application, panel: u8) -> Line<'static> {
         border_shortcuts(
             theme,
             &[
-                "<␣> select/open",
+                "<␣> select",
                 "t<e>st",
                 "<i>nfo",
                 "<Esc> back",
@@ -952,7 +952,7 @@ fn help_lines(theme: Theme) -> Vec<Line<'static>> {
         ("h/l · ←/→", "Settings: switch tabs; j/k · ↑/↓: select item"),
         ("n", "Add backend in Backend"),
         ("e", "Edit selected backend in Backend"),
-        ("␣", "Space: proxy expand/open/select; Rules refresh/toggle"),
+        ("␣", "Space: proxy expand/select (including groups); Rules refresh/toggle"),
         ("v", "Rules: select range with movement; Space refreshes Providers / disables rules; Esc exits"),
         ("↵", "Never submits a proxy selection"),
         ("s", "Proxy: select subgroup for its parent"),

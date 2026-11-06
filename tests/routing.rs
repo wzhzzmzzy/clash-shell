@@ -57,7 +57,7 @@ fn choose(a: &mut Application, group: &str, member: &str) {
 }
 
 #[tokio::test]
-async fn nested_navigation_enter_noop_and_selection_preserves_context() {
+async fn space_selects_subgroups_without_navigation_and_preserves_context() {
     let (fake, _dir, mut a) = setup().await;
     a.routing.choose_group("main".into());
     press(&mut a, K::Char(' '));
@@ -66,28 +66,27 @@ async fn nested_navigation_enter_noop_and_selection_preserves_context() {
     assert!(fake.data.routing.lock().unwrap().writes.is_empty());
     assert_eq!(a.routing.member.as_deref(), Some("auto"));
     press(&mut a, K::Char(' '));
-    assert_eq!(a.routing.group.as_deref(), Some("auto"));
-    press(&mut a, K::Esc);
-    assert_eq!(a.routing.group.as_deref(), Some("main"));
-    assert_eq!(a.routing.member.as_deref(), Some("auto"));
-    press(&mut a, K::Char('s'));
-    press(&mut a, K::Char('s'));
+    press(&mut a, K::Char(' '));
     done(&mut a).await;
     assert_eq!(fake.data.routing.lock().unwrap().writes.len(), 1);
+    assert_eq!(a.routing.group.as_deref(), Some("main"));
+    assert_eq!(a.routing.member.as_deref(), Some("auto"));
     assert_eq!(a.routing.group().unwrap().now.as_deref(), Some("auto"));
+    assert_eq!(a.routing.catalog.proxies["auto"].fixed.as_deref(), Some(""));
     assert!(a.routing.expanded);
-    press(&mut a, K::Char('s'));
+    press(&mut a, K::Char(' '));
     done(&mut a).await;
     assert!(a.notice.contains("Already selected"));
     assert_eq!(fake.data.routing.lock().unwrap().writes.len(), 1);
-    choose(&mut a, "main", "cycle");
-    press(&mut a, K::Char(' '));
-    press(&mut a, K::Char(' '));
-    assert!(a.notice.contains("Circular"));
-    assert_eq!(a.routing.group.as_deref(), Some("cycle"));
     let frame = snapshot(&a, 120, 36);
     assert!(frame.contains("GROUP"));
+    assert!(frame.contains("␣ select"));
+    assert!(!frame.contains("select/open"));
     assert!(!frame.contains("not available"));
+    press(&mut a, K::Esc);
+    assert!(!a.routing.expanded);
+    assert_eq!(a.routing.group.as_deref(), Some("main"));
+    assert_eq!(a.routing.member.as_deref(), Some("auto"));
 }
 #[tokio::test]
 async fn automatic_pin_uses_fixed_and_closes_only_preexisting_chain_ids() {

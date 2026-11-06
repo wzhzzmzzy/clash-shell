@@ -58,7 +58,6 @@ pub struct Routing {
     pub group: Option<String>,
     pub member: Option<String>,
     pub expanded: bool,
-    pub stack: Vec<(String, Option<String>)>,
     pub rules_column: usize,
     pub rule: usize,
     pub rule_provider: Option<String>,
@@ -133,7 +132,6 @@ impl Routing {
                 .and_then(|g| g.all.as_ref())
                 .and_then(|a| a.first())
                 .cloned();
-            self.stack.clear();
         }
     }
     fn apply(&mut self, snapshot: Snapshot) -> bool {
@@ -174,21 +172,11 @@ impl Routing {
         }
         if changed {
             self.delays.clear();
-            if self.stack.iter().any(|(group, member)| {
-                self.catalog
-                    .proxies
-                    .get(group)
-                    .and_then(|g| g.all.as_ref())
-                    .is_none_or(|all| member.as_ref().is_none_or(|m| !all.contains(m)))
-            }) {
-                self.stack.clear();
-            }
         }
         if self.group().is_none_or(|g| g.all.is_none()) {
             self.group = self.catalog.groups().first().map(|p| p.name.clone());
             self.member = None;
             self.expanded = false;
-            self.stack.clear();
         }
         if !self
             .group()
@@ -755,12 +743,7 @@ impl Application {
         }
     }
     pub(super) fn routing_back(&mut self) {
-        if let Some((group, member)) = self.routing.stack.pop() {
-            self.routing.group = Some(group);
-            self.routing.member = member;
-        } else {
-            self.routing.expanded = false;
-        }
+        self.routing.expanded = false;
     }
     pub(super) fn routing_key(&mut self, key: K) {
         if self.focus != 3 {
@@ -838,34 +821,6 @@ impl Application {
             K::Char(' ') => {
                 if !self.routing.expanded {
                     self.routing.expanded = self.routing.group().is_some();
-                    return;
-                }
-                let Some(member) = self.routing.member.clone() else {
-                    return;
-                };
-                if self
-                    .routing
-                    .catalog
-                    .proxies
-                    .get(&member)
-                    .is_some_and(|p| p.all.is_some())
-                {
-                    if self.routing.group.as_ref() == Some(&member)
-                        || self.routing.stack.iter().any(|(g, _)| g == &member)
-                    {
-                        self.notice = "Circular group reference; cannot enter again".into();
-                        return;
-                    }
-                    if let Some(group) = self.routing.group.clone() {
-                        self.routing.stack.push((group, Some(member.clone())));
-                    }
-                    self.routing.group = Some(member);
-                    self.routing.member = self
-                        .routing
-                        .group()
-                        .and_then(|g| g.all.as_ref())
-                        .and_then(|a| a.first())
-                        .cloned();
                 } else {
                     self.choose_proxy(false)
                 }

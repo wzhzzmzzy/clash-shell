@@ -87,7 +87,7 @@ The setting reads actual OS state. Existing matching entries are reused; a diffe
 | `h` / `l`, left / right in connection details | Select Yes / No; Space or Enter activates it |
 | `i` / Space in Logs | Open full details; Enter does nothing |
 | `u` in Connections / Logs | Toggle pause for this tab |
-| Space in Proxy | Expand a group, enter a subgroup, or select an ordinary member |
+| Space in Proxy | Expand a group; select the highlighted member, including subgroups |
 | `s` / `a` in Proxy | Select the highlighted subgroup for its parent / restore automatic selection |
 | `e` / `i` in Proxy | Test direct members / show complete details; Enter never changes selection |
 | `h` / `l` in Rules | Switch between Rule Providers and global Rules |
@@ -110,7 +110,7 @@ Connections pause freezes its displayed snapshot while the live collection keeps
 
 Logs pause keeps existing records and drops new arrivals; the title displays **[PAUSE]**. Scrolling up stops following but continues receiving. `G` resumes following without unpausing. The ring retains up to 1000 records and 8 MiB of message text; an evicted selection moves to the earliest remaining record and stays in reading mode. An open detail retains its own snapshot until closed. Subscription defaults to Info and can be changed via `,` → Logs; this changes `/logs?level=…`, not the core's `log-level`, and does not fetch older messages.
 
-Proxy group cards follow the configuration order exposed by the core’s Compatible `default` provider; a core without it falls back to `GLOBAL.all`, with omitted groups appended deterministically. Proxy cards show the current `now` separately from the highlighted candidate; automatic groups show Auto, Manual Pin or Pin unknown. Space enters a subgroup, `s` selects it for its parent, and Esc returns with the previous member selected. LoadBalance cannot be selected manually. Latency tests preserve member order and use each node's actual global/Provider source; ambiguous sources are skipped. They never call a group-wide unpin endpoint, but the core may change automatic routing or a pin as health changes. The default URL is `https://www.gstatic.com/generate_204`, configured timeout 5000 ms; group tests use at most 2000 ms per member and concurrency 5, matching zashboard dashboard-controlled tests. The batch validates its source catalog once and reuses one HTTP client/connection pool; periodic refresh still cancels tests if the source structure changes.
+Proxy group cards follow the configuration order exposed by the core’s Compatible `default` provider; a core without it falls back to `GLOBAL.all`, with omitted groups appended deterministically. Proxy cards show the current `now` separately from the highlighted candidate; automatic groups show Auto, Manual Pin or Pin unknown. Space selects the highlighted member for the current group, including subgroups, and keeps the group expanded. `s` also selects a subgroup. Esc returns to the group cards; expand a subgroup there to change its own members. LoadBalance cannot be selected manually. Latency tests preserve member order and use each node's actual global/Provider source; ambiguous sources are skipped. They never call a group-wide unpin endpoint, but the core may change automatic routing or a pin as health changes. The default URL is `https://www.gstatic.com/generate_204`, configured timeout 5000 ms; group tests use at most 2000 ms per member and concurrency 5, matching zashboard dashboard-controlled tests. The batch validates its source catalog once and reuses one HTTP client/connection pool; periodic refresh still cancels tests if the source structure changes.
 
 Selection reads current state before writing and skips already-satisfied targets. A confirmed write and matching readback may close only pre-existing connection IDs whose chains contained that group. New connections are not added, and uncertain writes or failed readback never cause a later delayed close. This preference defaults On and can be changed in `,` → Tests; Enter submits a field and saves it automatically. Rule toggles hold the user's intended target and revalidate ordered rule structure; statistics changes do not invalidate the target. Rules are **Runtime only**. The core lacks a unique rule-to-connection association, so disabling a rule asks you to handle connections manually.
 
@@ -188,8 +188,8 @@ CI runs formatting, Clippy and the test suite on Linux, macOS and Windows for `m
 To release, update the package version in `Cargo.toml` and `Cargo.lock`, commit and push `main`, then create and push a matching tag:
 
 ```sh
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
 The Release workflow also accepts an existing tag through **Run workflow**. If all builds succeeded but publishing failed, run **Publish built release** with that tag and the Release run ID to reuse the same verified artifacts without rebuilding. Tags containing a prerelease suffix produce prereleases. Publishing uses the workflow's built-in `GITHUB_TOKEN`; no personal token needs to be saved as a repository secret.
